@@ -69,6 +69,20 @@ static const unsigned long onclite_mpidr[NR_CPUS] = {
 #define FB_BPP			24
 #define FB_STRIDE		2160
 
+/* test4 (photos, 2026-12-02): LK scans the splash with MDP pipe RGB0 (MDSS 0x01a00000 + 0x15000):
+ *   SRC0_ADDR 0x90001000, SRC_SIZE 0x05f002d0 (720x1520), YSTRIDE0 0x870 (2160),
+ *   SRC_FORMAT 0x0002243f, UNPACK 0x00020001; VIG0/RGB1/DMA0 unused; CTL0..2 FLUSH read 0.
+ * Switching it to 32 bpp WORKS (text sharp, red/green/blue right):
+ *   SRC_FORMAT 0x000236ff, UNPACK 0x03020001, YSTRIDE0 0xb40 (2880), then CTL_FLUSH bit 3 (RGB0).
+ * Memory layout after the switch: bytes B,G,R,X = a8r8g8b8 little endian, what XNU's fbcon expects. */
+#define MDP_BASE		0x01a00000UL
+#define MDP_SSPP_RGB0		(MDP_BASE + 0x15000)
+#define MDP_CTL_FLUSH(n)	(MDP_BASE + 0x2000 + (n) * 0x200 + 0x18)
+#define MDP_FLUSH_RGB0		(1u << 3)
+#define FB32_FORMAT		0x000236ffu
+#define FB32_UNPACK		0x03020001u
+#define FB32_STRIDE		(720 * 4)
+
 /* ---- Storage: eMMC, SDHCI (sdhci-msm v4, older than ginkgo's v5) ---- */
 #define SDHC1_HC_BASE		0x07824900UL
 #define SDHC1_CORE_BASE		0x07824000UL

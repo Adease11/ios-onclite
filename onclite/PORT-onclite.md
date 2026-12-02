@@ -10,6 +10,8 @@
 | test1 | texte lisible : framebuffer LK **24 bpp, 2160 octets/ligne, ordre RGB** à 0x90001000 |
 | test2 | cœur de démarrage Silver (MIDR 0x51AF8014) : EL1, **pas de 16K**, pas de LSE ni PAN ; **GICv2** confirmé (352 IRQ, 8 CPU) ; timer 19,2 MHz ; framebuffer en **BGR** |
 | test3 | PSCI 1.0 ; `CPU_ON` réveille les **4 cœurs Gold** 0x100–0x103 (MIDR 0x51AF8002) en EL1, **tous avec les pages 16K** |
+| test4 | l'écran passe par le pipe MDP **RGB0** ; bascule **24 → 32 bpp réussie** (format 0x000236ff, unpack 0x03020001, stride 2880, flush CTL bit 3) : XNU pourra utiliser le framebuffer en a8r8g8b8 |
+| Compilation XNU | run 46878155024 réussi (15 min, macos-15-intel) : `kernel.development.sweet` (noyau ios-topaz de référence) |
 | Retour en fastboot après test | ne marche pas (repart sur Android) ; sans gravité |
 
 ## Stratégie noyau
@@ -22,6 +24,15 @@ Les deux défis du Redmi 7 ont déjà été résolus séparément par deux porta
 | **GICv2** (GIC-400, mémoire mappée) | **Galaxy S7** (Exynos 8890) — `wardevsa/ios-a5xelte`, branche `herolte` | pilote GICv2 de leur config `MACHINE_CONFIG=HEROLTE` ; leur loader démarre aussi depuis une partition (BOOT) et non `fastboot boot`, comme nous (recovery) |
 
 Restent propres au Redmi 7 : pilote **eMMC SDHCI** (0x07824900), tactile **Goodix GT1x** I²C-3 @0x14 (BLSP QUP v2, pas GENI), PMIC PM8953/PMI632 via SPMI @0x0200f000.
+
+## Dépôt et compilation
+
+- Fork public `ios-onclite` d'ios-topaz (branche `topaz`) sur le compte de l'utilisateur ; travail Redmi 7 sous `onclite/`.
+- `macos-14` n'existe plus sur GitHub Actions : workflow passé sur `macos-15-intel` (Xcode 16) + patch
+  `0999-onclite-xcode16-iig-kernel-content` repris du portage Galaxy S7 (`0083-xcode27-iig-kernel-content`).
+- Run 46878155024 : première compilation de référence (config SWEET + patchs topaz, sans changement onclite).
+- GICv2 à reprendre du S7 : `0086-a5xelte-gicv2-platform.patch` (GICC_IAR/EOIR dans `sleh_irq`, init GICD/GICC
+  dans `pe_init_fiq`, IPI par GICD_SGIR 0xf00, adresses lues dans l'ADT).
 
 ## Prochaines étapes
 
