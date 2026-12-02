@@ -45,7 +45,14 @@ truncate -s "$size" "$OUT/shim/Image"	# .bss and stacks exist as zeroed bytes
 
 # ADT + payload (kernel with resolved fixups, ADT, cmdline); LK hands it to us as the "ramdisk"
 python3 "$ROOT/tools/mkadt.py" "$OUT/onclite.adt" --onclite
-python3 "$ROOT/tools/mkpayload.py" "$KERNEL" "$OUT/onclite.adt" "$OUT/payload.bin" --cmdline "$CMDLINE"
+# ROOTIMG=FILE: a RAM disk root for md0 (mockfs serves a lone Mach-O as /sbin/launchd, e.g. sweet-init;
+# an HFS+ image is mounted as such). Boot with rd=md0 (added here).
+if [ -n "${ROOTIMG:-}" ]; then
+	python3 "$ROOT/tools/mkpayload.py" "$KERNEL" "$OUT/onclite.adt" "$OUT/payload.bin" \
+		--cmdline "$CMDLINE rd=md0" --ramdisk "$ROOTIMG"
+else
+	python3 "$ROOT/tools/mkpayload.py" "$KERNEL" "$OUT/onclite.adt" "$OUT/payload.bin" --cmdline "$CMDLINE"
+fi
 
 gzip -9 -n -c "$OUT/shim/Image" > "$OUT/shim/Image.gz"
 cat "$OUT/shim/Image.gz" "$DTB" > "$OUT/shim/Image-dtb"
