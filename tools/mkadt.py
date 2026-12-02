@@ -41,6 +41,20 @@ VTIMER_INTID = 19
 QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE = 0x08000000, 0x080a0000, 62500000
 QEMU_VTIMER_INTID = 27
 
+# --onclite: Redmi 7 (onclite/onc, SDM632, msm8953 family); see onclite/board_onclite.h.
+# Kernel RAM: the largest clean window of the 3 GB model, above LK's splash (0x90001000+0x13ff000)
+# and ramoops (0x91400000+0x400000): 0x92000000..0x1_00000000 (/proc/iomem under TWRP).
+ONC_PHYS_BASE, ONC_MEM_SIZE = 0x92000000, 0x6e000000
+# QGIC2 = GICv2: distributor + CPU interface (no redistributors, no ICC_* system registers)
+ONC_GICD, ONC_GICD_SIZE = 0x0b000000, 0x1000
+ONC_GICC, ONC_GICC_SIZE = 0x0b002000, 0x1000
+# DTS timer <1 2>,<1 3>,<1 4>,<1 1>: sec-phys, ns-phys, virt, hyp -> virtual timer = PPI 4 = INTID 20
+ONC_VTIMER_INTID = 20
+# LK splash, switched by the shim from 24 bpp to a8r8g8b8 on MDP pipe RGB0 (onclite test4)
+ONC_FB, ONC_FB_SIZE = 0x90001000, 0x013ff000
+ONC_FB_W, ONC_FB_H, ONC_FB_STRIDE = 720, 1520, 720 * 4
+ONC_ECID = 0x4f4e434c49000001  # 'ONCLI' + 1, synthetic
+
 BOOT_MANIFEST_HASH = hashlib.sha384(b'topaz boot manifest').digest()
 
 # The iOS userland is the iPhone X (iPhone10,3 / D22AP) IPSW. MobileGestalt
@@ -76,9 +90,11 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
-    """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
-    phys_base, mem_size = ((MID_PHYS_BASE, MID_MEM_SIZE) if midmem else
+def build(seed=None, qemu=False, highmem=False, native=False, midmem=False, onclite=False):
+    """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py).
+    onclite=True: Redmi 7 (GICv2, LK splash, eMMC: no UFS node)."""
+    phys_base, mem_size = ((ONC_PHYS_BASE, ONC_MEM_SIZE) if onclite else
+                           (MID_PHYS_BASE, MID_MEM_SIZE) if midmem else
                            (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE))
     gicd, gicr, timebase = (QEMU_GICD, QEMU_GICR, QEMU_TIMEBASE) if qemu else (GICD, GICR, TIMEBASE)
     seed = seed if seed is not None else os.urandom(64)
@@ -158,13 +174,23 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
     cpus = node('cpus', [ph(), ('#address-cells', u32(1)),
                          ('#size-cells', u32(0))], cpu_nodes)
 
-    gic = node('gic', [
-        ph(),
-        ('compatible', cstr('arm,gic-v3')),
-        ('interrupt-controller', b''),
-        ('virtual-timer-intid', u32(QEMU_VTIMER_INTID if qemu else VTIMER_INTID)),
-        ('reg', u64(gicd - SOC_BASE, GICD_SIZE, gicr - SOC_BASE, GICR_SIZE)),
-    ])
+    if onclite:
+        # reg = <GICD, size, GICC, size>, as the Galaxy S7 port's GICv2 platform code reads it
+        gic = node('gic', [
+            ph(),
+            ('compatible', cstr('arm,gic-400') + cstr('arm,cortex-a15-gic')),
+            ('interrupt-controller', b''),
+            ('virtual-timer-intid', u32(ONC_VTIMER_INTID)),
+            ('reg', u64(ONC_GICD - SOC_BASE, ONC_GICD_SIZE, ONC_GICC - SOC_BASE, ONC_GICC_SIZE)),
+        ])
+    else:
+        gic = node('gic', [
+            ph(),
+            ('compatible', cstr('arm,gic-v3')),
+            ('interrupt-controller', b''),
+            ('virtual-timer-intid', u32(QEMU_VTIMER_INTID if qemu else VTIMER_INTID)),
+            ('reg', u64(gicd - SOC_BASE, GICD_SIZE, gicr - SOC_BASE, GICR_SIZE)),
+        ])
     arm_io = node('arm-io', [
         ph(),
         ('device_type', cstr('sweet-io')),
@@ -199,12 +225,14 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
             ('canvas-height', u32(2400 if native else 2436)),
         ])])
 
+    fb, fb_size, fb_w, fb_h, fb_stride = ((ONC_FB, ONC_FB_SIZE, ONC_FB_W, ONC_FB_H, ONC_FB_STRIDE) if onclite
+                                          else (FB, FB_SIZE, FB_W, FB_H, FB_STRIDE))
     fbcon = node('sweet-fbcon', [
         ph(),
-        ('reg', u64(FB, FB_SIZE)),
-        ('width', u32(FB_W)),
-        ('height', u32(FB_H)),
-        ('stride', u32(FB_STRIDE)),
+        ('reg', u64(fb, fb_size)),
+        ('width', u32(fb_w)),
+        ('height', u32(fb_h)),
+        ('stride', u32(fb_stride)),
     ])
 
     # bsd/dev/sweet_ufs.c: the UFS host ABL leaves running (absolute physical reg).
@@ -241,21 +269,29 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False):
     # hw.model/hw.target (D22AP), model is hw.machine/hw.product
     # (iPhone10,3). 'xiaomi,sweet' and qcom,kryo470 stay because the
     # SweetPlatformExpert and CPU IONameMatch still use them.
+    board = (cstr('xiaomi,onclite') + cstr('xiaomi,sweet') + cstr('qcom,sdm632')) if onclite else \
+            (cstr('xiaomi,topaz') + cstr('xiaomi,sweet') + cstr('qcom,khaje'))
+    if onclite:
+        chosen.props = [(k, f, (struct.pack('<Q', ONC_ECID) if k == 'unique-chip-id' else
+                                u32(2) if k == 'display-scale' else
+                                cstr('onclite-shim') if k in ('firmware-version', 'system-firmware-version') else v))
+                        for k, f, v in chosen.props]
     return node('device-tree', [
         ph(),
-        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + cstr('xiaomi,topaz') + cstr('xiaomi,sweet') + cstr('qcom,khaje') + cstr('AppleARM')),
+        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + board + cstr('AppleARM')),
         ('model', cstr('iPhone10,3')),
         ('target-type', cstr('D22')),
         ('target-sub-type', cstr('D22AP')),
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if qemu or onclite else [ufs]))
 
 
 if __name__ == '__main__':
     root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv,
-                 native='--native' in sys.argv, midmem='--midmem' in sys.argv)
+                 native='--native' in sys.argv, midmem='--midmem' in sys.argv,
+                 onclite='--onclite' in sys.argv)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:
