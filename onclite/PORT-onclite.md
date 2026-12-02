@@ -1,0 +1,33 @@
+# Portage iOS 16 → Redmi 7 (onclite / onc, SDM632)
+
+## Fait (2026-12-02)
+
+| Étape | Résultat |
+|---|---|
+| Sauvegarde | `backup-redmi7/` : persist, persistbak, modemst1/2, fsg, fsc, boot, recovery (TWRP), dtbo, vbmeta, devinfo, splash, logo, misc, DDR, sec. SHA1 vérifiés contre le téléphone |
+| Lancer notre code | `fastboot boot` **refusé** par LK (même TWRP officiel). Méthode : image dans `recovery` → `adb reboot recovery`. Format accepté : boot header v1, `Image.gz` + DTB SDM632+PMI632 (msm-id 349, pmic-id 65558 37), os_patch_level 2099-12 |
+| test0 | écran blanc → **notre code s'exécute** |
+| test1 | texte lisible : framebuffer LK **24 bpp, 2160 octets/ligne, ordre RGB** à 0x90001000 |
+| test2 | cœur de démarrage Silver (MIDR 0x51AF8014) : EL1, **pas de 16K**, pas de LSE ni PAN ; **GICv2** confirmé (352 IRQ, 8 CPU) ; timer 19,2 MHz ; framebuffer en **BGR** |
+| test3 | PSCI 1.0 ; `CPU_ON` réveille les **4 cœurs Gold** 0x100–0x103 (MIDR 0x51AF8002) en EL1, **tous avec les pages 16K** |
+| Retour en fastboot après test | ne marche pas (repart sur Android) ; sans gravité |
+
+## Stratégie noyau
+
+Les deux défis du Redmi 7 ont déjà été résolus séparément par deux portages publics basés sur ios-sweet :
+
+| Défi | Portage qui l'a résolu | Quoi reprendre |
+|---|---|---|
+| Cœurs **ARMv8.0** (pas de LSE, pas de PAN, pas de `ldapr`) | **ios-topaz** (Redmi Note 12 4G, SD685) — `MakrSas/ios-topaz`, branche `topaz` | patch 0081 (émulation LSE/`ldapr` dans `handle_uncategorized`), build `-mcpu=cortex-a53`, PAN off ; démarrage sur un cœur Gold (A73) via PSCI `CPU_ON` si le cœur de boot n'a pas les pages 16K |
+| **GICv2** (GIC-400, mémoire mappée) | **Galaxy S7** (Exynos 8890) — `wardevsa/ios-a5xelte`, branche `herolte` | pilote GICv2 de leur config `MACHINE_CONFIG=HEROLTE` ; leur loader démarre aussi depuis une partition (BOOT) et non `fastboot boot`, comme nous (recovery) |
+
+Restent propres au Redmi 7 : pilote **eMMC SDHCI** (0x07824900), tactile **Goodix GT1x** I²C-3 @0x14 (BLSP QUP v2, pas GENI), PMIC PM8953/PMI632 via SPMI @0x0200f000.
+
+## Prochaines étapes
+
+1. ~~Lire test2/test3~~ → **décidé : XNU 16K pages sur les 4 cœurs Gold**, exactement comme ios-topaz (même MIDR Silver, Gold ARMv8.0 avec TGran16).
+2. Shim onclite : console 24 bpp, réveil d'un cœur Gold par PSCI si besoin, init GICv2, chargement du payload XNU depuis le ramdisk de l'image recovery.
+3. Noyau : ios-sweet + patches ios-topaz (v8.0) + GICv2 du S7, compilé sur runner macOS GitHub (compte de l'utilisateur).
+4. Démarrage depuis RAM jusqu'à « waiting for root device ».
+5. Pilote eMMC, racine HFS+ dans `userdata` (**efface Android** — à confirmer avant).
+6. Tactile, boutons.
