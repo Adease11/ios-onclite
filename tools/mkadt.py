@@ -276,6 +276,11 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False, oncl
                                 u32(2) if k == 'display-scale' else
                                 cstr('onclite-shim') if k in ('firmware-version', 'system-firmware-version') else v))
                         for k, f, v in chosen.props]
+        # SweetFramebuffer (AppleCLCD, matched by disp0) pokes the topaz MDP/DSI/Adreno at fixed
+        # addresses (0x5e0xxxx) unconditionally: on SDM632 that resets the SoC (onclite run 2:
+        # silent reboot ~30 s after "Serial requested"). No disp0 / wlan until it has an onclite path.
+        arm_io.children = [c for c in arm_io.children
+                           if dict((k, v) for k, f, v in c.props).get('name') not in (b'disp0\0', b'wlan\0')]
     return node('device-tree', [
         ph(),
         ('compatible', cstr('D22AP') + cstr('iPhone10,3') + board + cstr('AppleARM')),

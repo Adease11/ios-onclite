@@ -13,7 +13,10 @@ ROOT=$(cd ../.. && pwd)
 OUT=$ROOT/onclite/out
 SH=$ROOT/shim
 KERNEL=${1:-$ROOT/xnu/out/kernel.development.sweet}
-CMDLINE=${2:-"debug=0xc serial=3 cpus=1 keepsyms=1 -noprogress"}
+# The sweet/topaz drivers below default to on and hit topaz MMIO (cpufreq 0xf523000, touch QUP
+# 0x4a88000, keys SPMI 0x1c40000, USB 0xa600000, gauge/charger over SPMI): off on the Redmi 7 until
+# each has an onclite path.
+CMDLINE=${2:-"debug=0xc serial=3 cpus=1 keepsyms=1 -noprogress sweetcpufreq=0 sweettouch=0 sweetkeys=0 sweetusb=0 sweetbattery=0 sweetchg=0 sweetaccel=0"}
 DTB=$OUT/onclite-base.dtb
 mkdir -p "$OUT/shim"
 [ -f "$DTB" ] || { echo "missing $DTB" >&2; exit 1; }
