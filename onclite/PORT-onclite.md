@@ -34,6 +34,16 @@ Restent propres au Redmi 7 : pilote **eMMC SDHCI** (0x07824900), tactile **Goodi
 - GICv2 à reprendre du S7 : `0086-a5xelte-gicv2-platform.patch` (GICC_IAR/EOIR dans `sleh_irq`, init GICD/GICC
   dans `pe_init_fiq`, IPI par GICD_SGIR 0xf00, adresses lues dans l'ADT).
 
+## Démarrages XNU sur le téléphone (2026-12-02)
+
+| Essai | Noyau / image | Résultat |
+|---|---|---|
+| 1 | topaz (GICv3) | XNU démarre (VM, fbcon), panic `find_gicr_pe_base: cannot find GICR base for core 0` (pe_fiq.c:73) : attendu |
+| 2 | + `0990-onclite-gicv2` (run 46965905706) | `cpu=0 mpidr=0x100 came alive; SGI1 OK`, `1/1 CPUs initialized, SGI1 verified`, BSD, MAC, AMFI, AKS, IOWatchdog, IOCoreSurface, HID, platform expert ; puis ~30 s et **reset silencieux** (pas de panic : `debug=0xc` aurait figé l'écran) |
+| 3 | même noyau ; ADT sans `disp0`/`wlan`, boot-args `sweetcpufreq=0 sweettouch=0 sweetkeys=0 sweetusb=0 sweetbattery=0 sweetchg=0 sweetaccel=0` | va jusqu'au montage de la racine : `Failed to write boot-picker-bringup-reason to NVRAM` = `IOSetRecoveryBoot(BSD_BOOTFAIL_MEDIA_MISSING)` puis reboot. **XNU démarre entièrement ; il ne manque que le disque** |
+
+Conclusion de l'essai 2→3 : les pilotes sweet/topaz actifs par défaut (SweetFramebuffer : MDP/DSI/Adreno topaz à 0x5e0xxxx sans condition ; cpufreq 0xf523000 ; touch QUP 0x4a88000 ; keys/battery SPMI ; USB 0xa600000) font réinitialiser le SDM632. Chacun devra avoir un chemin onclite avant d'être réactivé.
+
 ## Prochaines étapes
 
 1. ~~Lire test2/test3~~ → **décidé : XNU 16K pages sur les 4 cœurs Gold**, exactement comme ios-topaz (même MIDR Silver, Gold ARMv8.0 avec TGran16).
