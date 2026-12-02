@@ -1,0 +1,214 @@
+From: onclite
+Subject: [PATCH] onclite: GICv2 (QGIC2) interrupt path for the Redmi 7 (SDM632)
+
+Selected at boot when /arm-io/gic is compatible "arm,gic-400" (mkadt.py --onclite):
+memory-mapped GICD/GICC instead of GICv3 redistributors and ICC_* system registers.
+pe_init_fiq() sets up each CPU's banked SGI/PPI state and CPU interface; sleh_irq()
+acks/EOIs through GICC_IAR/EOIR; SweetCPU::signalCPU() sends SGIs through GICD_SGIR.
+GICv3 targets (sweet, topaz) are unchanged. Based on the Galaxy S7 port's GICv2 code
+(wardevsa/ios-a5xelte, herolte, 0086-a5xelte-gicv2-platform).
+---
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+index 96c557b..64c8d12 100644
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -20,6 +20,9 @@
+ 
+ extern "C" void sweet_secondary_entry(void);
+ extern "C" boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
++/* onclite GICv2 (pexpert/arm/pe_fiq.c) */
++extern "C" int sweet_gic_v2;
++extern "C" void sweet_gic2_sgi(unsigned int logical_cpu, unsigned int intid);
+ 
+ class SweetCPU;
+ static SweetCPU *sweet_cpus[MAX_CPUS];
+@@ -218,6 +221,11 @@ SweetCPU::signalCPU(IOCPU *target)
+ 	if (logical >= topology->num_cpus) {
+ 		panic("SWEET CPU: invalid SGI target %u", logical);
+ 	}
++	/* onclite: GICv2, SGIs go through GICD_SGIR with GIC CPU interface masks (pe_fiq.c) */
++	if (sweet_gic_v2) {
++		sweet_gic2_sgi(logical, SWEET_IPI_SGI);
++		return;
++	}
+ 	/* Use the TARGET affinity, including Aff1, never the sender's MPIDR. */
+ 	uint64_t mpidr = topology->cpus[logical].phys_id;
+ 	unsigned int aff0 = mpidr & 0xff;
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index a2a8c1b..d305e86 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1939,8 +1939,16 @@ sleh_irq(arm_saved_state_t *state)
+ 	 * sweet: TrustZone owns GIC Group 0, so the timer and IPIs that other
+ 	 * ARM64 targets take as FIQs arrive here as Group 1 IRQs.
+ 	 */
+-	uint64_t iar = __builtin_arm_rsr64("ICC_IAR1_EL1");
+-	uint32_t intid = (uint32_t)(iar & 0xFFFFFF);
++	/* onclite: GICv2 (memory-mapped GICC_IAR/EOIR, INTID in bits 9:0) instead of ICC_* (pe_fiq.c) */
++	extern int sweet_gic_v2;
++	extern uint32_t sweet_gic2_ack(void);
++	extern void sweet_gic2_eoi(uint32_t);
++#define SWEET_EOI(v) do { \
++	        if (sweet_gic_v2) { sweet_gic2_eoi((uint32_t)(v)); } \
++	        else { __builtin_arm_wsr64("ICC_EOIR1_EL1", (v)); } \
++	} while (0)
++	uint64_t iar = sweet_gic_v2 ? (uint64_t)sweet_gic2_ack() : __builtin_arm_rsr64("ICC_IAR1_EL1");
++	uint32_t intid = (uint32_t)(iar & (sweet_gic_v2 ? 0x3FF : 0xFFFFFF));
+ 
+ 	if (intid >= 1020 && intid <= 1023) {
+ 		return; /* spurious */
+@@ -1951,11 +1959,11 @@ sleh_irq(arm_saved_state_t *state)
+ 		INTERRUPT_MASKED_DEBUG_START(rtclock_intr, DBG_INTR_TYPE_TIMER);
+ 		rtclock_intr(TRUE);
+ 		INTERRUPT_MASKED_DEBUG_END();
+-		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++		SWEET_EOI(iar);
+ 	} else if (intid < 16) {
+ 		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_IPI);
+ 		/* Ack before handling so an IPI raised meanwhile is not lost */
+-		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++		SWEET_EOI(iar);
+ 		__builtin_arm_isb(ISB_SY);
+ 		cpu_signal_handler();
+ 	} else {
+@@ -1966,8 +1974,9 @@ sleh_irq(arm_saved_state_t *state)
+ 			    cdp->interrupt_nub,
+ 			    intid);
+ 		}
+-		__builtin_arm_wsr64("ICC_EOIR1_EL1", iar);
++		SWEET_EOI(iar);
+ 	}
++#undef SWEET_EOI
+ 	__builtin_arm_isb(ISB_SY);
+ #else
+ 	sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index 6089db9..ae66b12 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -26,6 +26,89 @@ static vm_offset_t gicd_base;
+ static vm_offset_t gicr_base;
+ static vm_offset_t gicr_size;
+ 
++#if defined(SWEET)
++/*
++ * onclite (Redmi 7, SDM632): the GIC is a GICv2 (QGIC2): memory-mapped distributor and
++ * CPU interface, no redistributors and no ICC_* system registers. Selected at boot when
++ * /arm-io/gic is compatible "arm,gic-400"; reg = <GICD, size, GICC, size>.
++ * Based on the Galaxy S7 port's GICv2 platform code (wardevsa/ios-a5xelte, 0086).
++ */
++#include <string.h>
++#define SWEET_GIC2_MAX_CPUS 8
++int sweet_gic_v2;
++static vm_offset_t gicc_base;
++/* GICv2 CPU interface number mask of each logical CPU (GICD_ITARGETSR0 is banked) */
++static uint8_t sweet_gic2_cpu_mask[SWEET_GIC2_MAX_CPUS];
++
++#define GIC2_GICD_CTLR          0x000
++#define GIC2_GICD_ISENABLER0    0x100
++#define GIC2_GICD_IPRIORITYR    0x400
++#define GIC2_GICD_ITARGETSR     0x800
++#define GIC2_GICD_SGIR          0xf00
++#define GIC2_GICC_CTLR          0x000
++#define GIC2_GICC_PMR           0x004
++#define GIC2_GICC_BPR           0x008
++#define GIC2_GICC_IAR           0x00c
++#define GIC2_GICC_EOIR          0x010
++
++uint32_t
++sweet_gic2_ack(void)
++{
++	return *(volatile uint32_t *)(gicc_base + GIC2_GICC_IAR);
++}
++
++void
++sweet_gic2_eoi(uint32_t iar)
++{
++	*(volatile uint32_t *)(gicc_base + GIC2_GICC_EOIR) = iar;
++}
++
++void
++sweet_gic2_sgi(unsigned int logical_cpu, unsigned int intid)
++{
++	uint32_t mask = logical_cpu < SWEET_GIC2_MAX_CPUS ? sweet_gic2_cpu_mask[logical_cpu] : 0;
++	uint32_t sgir;
++
++	if (mask) {
++		sgir = (mask << 16) | (intid & 0xf);            /* TargetListFilter 0: the listed CPUs */
++	} else if (logical_cpu == (unsigned int)ml_get_cpu_number_local()) {
++		sgir = (2U << 24) | (intid & 0xf);              /* TargetListFilter 2: this CPU only */
++	} else {
++		panic("onclite GICv2: no CPU interface mask for cpu %u", logical_cpu);
++	}
++	__asm__ volatile ("dsb ishst" ::: "memory");
++	*(volatile uint32_t *)(gicd_base + GIC2_GICD_SGIR) = sgir;
++	__builtin_arm_isb(ISB_SY);
++}
++
++/* Per-CPU GICv2 setup: banked SGI/PPI state and this CPU's interface. */
++static void
++sweet_gic2_init_cpu(void)
++{
++	unsigned int cpu = (unsigned int)ml_get_cpu_number_local();
++
++	for (unsigned int i = 0; i < 32; i += 4) {
++		*(volatile uint32_t *)(gicd_base + GIC2_GICD_IPRIORITYR + i) = 0xA0A0A0A0;
++	}
++	*(volatile uint32_t *)(gicd_base + GIC2_GICD_ISENABLER0) =
++	    (1U << sweet_vtimer_intid) | (1U << SWEET_IPI_SGI);
++	if (cpu < SWEET_GIC2_MAX_CPUS) {
++		/* byte 0 of the banked ITARGETSR0 reads as this CPU's own interface mask */
++		sweet_gic2_cpu_mask[cpu] = (uint8_t)(*(volatile uint32_t *)(gicd_base + GIC2_GICD_ITARGETSR) & 0xff);
++	}
++	*(volatile uint32_t *)(gicc_base + GIC2_GICC_PMR) = 0xff;
++	*(volatile uint32_t *)(gicc_base + GIC2_GICC_BPR) = 0;
++	/* Non-secure view: bit 0 = EnableGrp1 (our interrupts); EOImode 0 (EOIR also deactivates) */
++	*(volatile uint32_t *)(gicc_base + GIC2_GICC_CTLR) =
++	    (*(volatile uint32_t *)(gicc_base + GIC2_GICC_CTLR) & ~(1U << 9)) | 1U;
++	*(volatile uint32_t *)(gicd_base + GIC2_GICD_CTLR) =
++	    *(volatile uint32_t *)(gicd_base + GIC2_GICD_CTLR) | 1U;
++	__builtin_arm_isb(ISB_SY);
++	kprintf("onclite GICv2: cpu %u mpidr 0x%llx interface mask 0x%x\n", cpu,
++	    __builtin_arm_rsr64("MPIDR_EL1") & 0xffffULL, cpu < SWEET_GIC2_MAX_CPUS ? sweet_gic2_cpu_mask[cpu] : 0);
++}
++#endif /* SWEET */
++
+ static uint32_t
+ _gic_read32(vm_offset_t addr)
+ {
+@@ -121,6 +204,35 @@ pe_init_fiq()
+ 
+ 		vm_offset_t soc_base_phys = pe_arm_get_soc_base_phys();
+ 
++#if defined(SWEET)
++		void const *compat;
++		unsigned int compat_size;
++		if (SecureDTGetProperty(entry, "compatible", &compat, &compat_size) == kSuccess &&
++		    compat_size >= sizeof("arm,gic-400") &&
++		    strncmp((const char *)compat, "arm,gic-400", sizeof("arm,gic-400")) == 0) {
++			uint64_t const *r = (uint64_t const *)prop;
++			gicd_base = ml_io_map(soc_base_phys + r[0], r[1]);
++			gicc_base = ml_io_map(soc_base_phys + r[2], r[3]);
++			if (!gicd_base || !gicc_base) {
++				panic("%s: cannot map GICv2 distributor/CPU interface", __func__);
++			}
++			sweet_gic_v2 = 1;
++			kprintf("onclite GICv2: GICD 0x%llx GICC 0x%llx\n",
++			    (uint64_t)(soc_base_phys + r[0]), (uint64_t)(soc_base_phys + r[2]));
++		}
++	}
++	if (sweet_gic_v2) {
++		sweet_gic2_init_cpu();
++		return;
++	}
++	if (!gicr_base) {
++		void const *prop;
++		unsigned int prop_size;
++		(void)SecureDTLookupEntry(NULL, "/arm-io/gic", &entry);
++		(void)SecureDTGetProperty(entry, "reg", &prop, &prop_size);
++		vm_offset_t soc_base_phys = pe_arm_get_soc_base_phys();
++#endif /* SWEET */
++
+ 		uint64_t const gicd_base_prop = ((uint64_t const *) prop)[0];
+ 		uint64_t const gicd_size_prop = ((uint64_t const *) prop)[1];
+ 		uint64_t const gicr_base_prop = ((uint64_t const *) prop)[2];
