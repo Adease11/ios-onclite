@@ -42,9 +42,18 @@ Restent propres au Redmi 7 : pilote **eMMC SDHCI** (0x07824900), tactile **Goodi
 | 2 | + `0990-onclite-gicv2` (run 46965905706) | `cpu=0 mpidr=0x100 came alive; SGI1 OK`, `1/1 CPUs initialized, SGI1 verified`, BSD, MAC, AMFI, AKS, IOWatchdog, IOCoreSurface, HID, platform expert ; puis ~30 s et **reset silencieux** (pas de panic : `debug=0xc` aurait figé l'écran) |
 | 3 | même noyau ; ADT sans `disp0`/`wlan`, boot-args `sweetcpufreq=0 sweettouch=0 sweetkeys=0 sweetusb=0 sweetbattery=0 sweetchg=0 sweetaccel=0` | va jusqu'au montage de la racine : `Failed to write boot-picker-bringup-reason to NVRAM` = `IOSetRecoveryBoot(BSD_BOOTFAIL_MEDIA_MISSING)` puis reboot. **XNU démarre entièrement ; il ne manque que le disque** |
 
+| 4 | même noyau + RAM disk mockfs = `sweet-init` (`tools/sweet-init.S` + `tools/mkinit.py`), `rd=md0` (`ROOTIMG=` dans `onclite/shim/build.sh`) | **USERSPACE SUR LE TÉLÉPHONE** : `*** SWEET userspace: init running as PID 1 ***` puis `SWEET init: still alive` répété (5 s) — exec Mach-O signé, syscalls, console, timer/ordonnanceur via GICv2 OK (confirmé par l'utilisateur, 2026-12-02) |
+
 Conclusion de l'essai 2→3 : les pilotes sweet/topaz actifs par défaut (SweetFramebuffer : MDP/DSI/Adreno topaz à 0x5e0xxxx sans condition ; cpufreq 0xf523000 ; touch QUP 0x4a88000 ; keys/battery SPMI ; USB 0xa600000) font réinitialiser le SDM632. Chacun devra avoir un chemin onclite avant d'être réactivé.
 
-## Prochaines étapes
+## Prochaines étapes (mises à jour)
+
+Fait : 1 (16K Gold), 2 (shim), 3 (noyau ios-topaz + GICv2), 4 (démarrage depuis la RAM jusqu'à PID 1).
+Suivant : **pilote eMMC** — d'abord une sonde en lecture seule (test5 : lire la table GPT par le contrôleur SDHCI
+que LK laisse configuré), puis un pilote noyau (bloc + IOMedia), puis la racine iOS HFS+ dans `userdata`
+(**efface Android** : accord explicite de l'utilisateur requis avant).
+
+## Prochaines étapes (plan initial)
 
 1. ~~Lire test2/test3~~ → **décidé : XNU 16K pages sur les 4 cœurs Gold**, exactement comme ios-topaz (même MIDR Silver, Gold ARMv8.0 avec TGran16).
 2. Shim onclite : console 24 bpp, réveil d'un cœur Gold par PSCI si besoin, init GICv2, chargement du payload XNU depuis le ramdisk de l'image recovery.
