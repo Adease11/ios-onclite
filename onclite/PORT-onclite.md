@@ -46,6 +46,18 @@ Restent propres au Redmi 7 : pilote **eMMC SDHCI** (0x07824900), tactile **Goodi
 
 Conclusion de l'essai 2→3 : les pilotes sweet/topaz actifs par défaut (SweetFramebuffer : MDP/DSI/Adreno topaz à 0x5e0xxxx sans condition ; cpufreq 0xf523000 ; touch QUP 0x4a88000 ; keys/battery SPMI ; USB 0xa600000) font réinitialiser le SDM632. Chacun devra avoir un chemin onclite avant d'être réactivé.
 
+## eMMC (2026-12-04/05)
+
+| Test | Résultat |
+|---|---|
+| test5 | lecture LBA 1 avec le contrôleur tel que LK le laisse : `DEAD0002` (aucune réponse) |
+| test6 | réveil CMD5/CMD7 (RCA 2) : CMD5 `DEAD0012`, la commande ne part même pas |
+| test7/8 | horloge lente + CMD0, puis horloges GCC : CMD0 `DEAD0012` |
+| cause | lk2nd `target_uninit()` : `mmc_put_card_to_sleep()` (CMD7 désélection, CMD5 sommeil) + `sdhci_mode_disable()` (core 0x78 bit 0 à 0) avant de lancer un noyau |
+| **test9** | **init complète façon LK, lecture seule : GPT « EFI PART » lu et `userdata` trouvée (étape 7)** — résultat lu sans photo : la durée avant reset vaut 5 s + 15 s × étape ; étalonnage 26 s, test9 132 s ⇒ étape 7. `onclite/tools/run-timed.ps1` |
+
+Séquence qui marche (test9/main.c) : GCC SDCC1 BCR reset, AHB + APPS CBCR, RCG = CXO 19,2 MHz ; vendor func (hc+0x10c) = 0xA1C ; core+0x78 |= bit0 | bit13 ; SDHCI RESET_ALL ; PWRCTL (core+0xdc/e0/e4/e8) clear/ack, mask 0xF ; vendor caps (hc+0x11c) |= 1,8 V ; puissance 1,8 V (0x0A puis 0x0B) puis attente d'une demande PWRCTL (bits 0-3 : Linux bit 1 = BUS_ON) et ack (bit 0 bus, bit 2 IO) ; bus 1 bit, 400 kHz (diviseur SDHCI 24) ; CMD0, CMD1 (0x40FF8080) jusqu'à OCR prêt, CMD2, CMD3 (RCA 2), CMD7, CMD13, CMD17 PIO.
+
 ## Prochaines étapes (mises à jour)
 
 Fait : 1 (16K Gold), 2 (shim), 3 (noyau ios-topaz + GICv2), 4 (démarrage depuis la RAM jusqu'à PID 1).
