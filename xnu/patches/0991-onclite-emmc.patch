@@ -1,11 +1,12 @@
 From: onclite
-Subject: [PATCH] onclite: read-only eMMC root device for the Redmi 7 (SDM632)
+Subject: [PATCH] onclite: eMMC root device for the Redmi 7 (SDM632)
 
 bsd/dev/onclite_emmc.c redoes LK's SDCC1 bring-up (LK puts the eMMC to sleep and turns
 the SDHCI mode off before it starts a kernel) and exposes one GPT partition (emmcroot=,
-default userdata) as /dev/emmcroot0, polled PIO, read-only. rd=emmcroot0 roots on it.
+default userdata) as /dev/emmcroot0, polled PIO. rd=emmcroot0 roots on it. Writes only
+with emmcrw=1, each one re-checked against the partition bounds before it is issued.
 boot-arg emmctest=1/2: self-test that encodes the bring-up stage in the time before a
-PS_HOLD reset (read from the PC, no screen photo needed). Needs the ADT node /onclite-emmc.
+PS_HOLD reset (read from the PC). Needs the ADT node /onclite-emmc.
 ---
 diff --git a/bsd/conf/files b/bsd/conf/files
 index c2864ab..32e10f9 100644
@@ -21,10 +22,10 @@ index c2864ab..32e10f9 100644
  bsd/dev/redwood_apple80211.c	standard
 diff --git a/bsd/dev/onclite_emmc.c b/bsd/dev/onclite_emmc.c
 new file mode 100644
-index 0000000..3714b3d
+index 0000000..d52cad9
 --- /dev/null
 +++ b/bsd/dev/onclite_emmc.c
-@@ -0,0 +1,604 @@
+@@ -0,0 +1,673 @@
 +/*
 + * onclite (Redmi 7, SDM632) internal eMMC root device, READ-ONLY.
 + *
@@ -40,7 +41,8 @@ index 0000000..3714b3d
 + * name (boot-arg emmcroot=, default "userdata") and exposes it as the BSD disk emmcroot0
 + * (remmcroot0), 512-byte sectors. Root on it with rd=emmcroot0.
 + *
-+ * NO WRITE PATH: no CMD24/25, no erase, no CMD6/SWITCH. Opening for write gives EROFS.
++ * Writes (CMD24/CMD25) only with boot-arg emmcrw=1, and every write is checked against the
++ * partition bounds again right before it is issued (write_sectors). No erase, no CMD6/SWITCH.
 + *
 + * Self-test without a screen photo (boot-arg emmctest): IOFindBSDRoot calls
 + * onclite_emmc_selftest() first. emmctest=1 brings the eMMC up, then waits 5 s + 15 s * stage and
@@ -109,6 +111,7 @@ index 0000000..3714b3d
 +static struct {
 +	vm_offset_t core, gcc;
 +	bool ready;
++	bool writable;                  /* boot-arg emmcrw=1, set only once the partition bounds are known */
 +	uint64_t first, nsect;          /* partition, in 512-byte sectors */
 +	int bmajor, cmajor;
 +	dev_t bdev;
@@ -216,6 +219,62 @@ index 0000000..3714b3d
 +	for (uint32_t t = 0; !((st = c_rd(R_INT)) & ((1u << 1) | (1u << 15))); t += 10) {
 +		if (t > 1000000) {
 +			return 0xdead0003;
++		}
++		delay(10);
++	}
++	c_wr(R_INT, 0xffffffffu);
++	return (st & (1u << 15)) ? st : 0;
++}
++
++/*
++ * PIO write of count (1..MAX_XFER) sectors at DEVICE sector lba. Only called with oe.writable set,
++ * and the range is checked against the partition HERE, right before the command goes out, so no
++ * write can land outside the named partition whatever the caller computed.
++ */
++static uint32_t
++write_sectors(uint64_t lba, uint32_t count, const uint8_t *src)
++{
++	if (!oe.writable || count == 0 || count > MAX_XFER || lba > 0xffffffffull ||
++	    lba < oe.first || lba + count > oe.first + oe.nsect) {
++		printf("ONCLITE eMMC: REFUSING write of %u sectors at %#llx (partition %#llx+%#llx)\n",
++		    count, lba, oe.first, oe.nsect);
++		return 0xdead00fe;
++	}
++	if (wait_bits(R_PRESENT, 3, 0, 1000000)) {
++		return 0xdead0101;
++	}
++	c_wr(R_INT, 0xffffffffu);
++	c_wr(R_BLK, (count << 16) | SECTOR);
++	c_wr(R_ARG, (uint32_t)lba);
++	if (count == 1) {
++		/* CMD24, data, idx + crc check, R1; write, block count enable */
++		c_wr(R_XFER_CMD, (0x183au << 16) | 0x02);
++	} else {
++		/* CMD25; write, multi-block, auto CMD12, block count enable */
++		c_wr(R_XFER_CMD, (0x193au << 16) | 0x26);
++	}
++	uint32_t st;
++	for (uint32_t b = 0; b < count; b++) {
++		for (uint32_t t = 0; !((st = c_rd(R_INT)) & ((1u << 4) | (1u << 15))); t += 5) {	/* buffer write ready */
++			if (t > 2000000) {
++				return 0xdead0102;
++			}
++			delay(5);
++		}
++		if (st & (1u << 15)) {
++			return st;
++		}
++		c_wr(R_INT, 1u << 4);
++		uint32_t w[SECTOR / 4];
++		memcpy(w, src + (size_t)b * SECTOR, SECTOR);
++		for (uint32_t i = 0; i < SECTOR / 4; i++) {
++			c_wr(R_DATA, w[i]);
++		}
++	}
++	/* transfer complete also covers the card's programming busy */
++	for (uint32_t t = 0; !((st = c_rd(R_INT)) & ((1u << 1) | (1u << 15))); t += 10) {
++		if (t > 5000000) {
++			return 0xdead0103;
 +		}
 +		delay(10);
 +	}
@@ -382,7 +441,7 @@ index 0000000..3714b3d
 +	if (!oe.ready) {
 +		return ENXIO;
 +	}
-+	return (flags & FWRITE) ? EROFS : 0;
++	return ((flags & FWRITE) && !oe.writable) ? EROFS : 0;
 +}
 +
 +static int
@@ -400,8 +459,10 @@ index 0000000..3714b3d
 +	uint32_t count = buf_count(bp);
 +	uint64_t part_bytes = oe.nsect * SECTOR;
 +
++	bool rd = (buf_flags(bp) & B_READ) != 0;
++
 +	buf_setresid(bp, count);
-+	if (!(buf_flags(bp) & B_READ)) {
++	if (!rd && !oe.writable) {
 +		error = EROFS;
 +		goto done;
 +	}
@@ -419,10 +480,11 @@ index 0000000..3714b3d
 +	lck_mtx_lock(&onclite_emmc_lock);
 +	for (uint32_t done = 0; done < count;) {
 +		uint32_t n = MIN((count - done) / SECTOR, MAX_XFER);
-+		uint32_t e = read_sectors(oe.first + (off + done) / SECTOR, n, (uint8_t *)vaddr + done);
++		uint64_t lba = oe.first + (off + done) / SECTOR;
++		uint32_t e = rd ? read_sectors(lba, n, (uint8_t *)vaddr + done) :
++		    write_sectors(lba, n, (const uint8_t *)vaddr + done);
 +		if (e) {
-+			printf("ONCLITE eMMC: read of %u sectors at %#llx failed: %#x\n", n,
-+			    oe.first + (off + done) / SECTOR, e);
++			printf("ONCLITE eMMC: %s of %u sectors at %#llx failed: %#x\n", rd ? "read" : "write", n, lba, e);
 +			error = EIO;
 +			break;
 +		}
@@ -456,16 +518,17 @@ index 0000000..3714b3d
 +		*o = oe.nsect;
 +		return 0;
 +	case DKIOCISWRITABLE:
-+		*f = 0;
++		*f = oe.writable;
 +		return 0;
 +	case DKIOCSYNCHRONIZE:
 +	case DKIOCSYNCHRONIZECACHE:
++		/* writes are synchronous: transfer complete waits for the card's programming busy */
 +		return 0;
 +	case DKIOCGETMAXBLOCKCOUNTREAD:
 +		*o = MAX_XFER;
 +		return 0;
 +	case DKIOCGETMAXBLOCKCOUNTWRITE:
-+		*o = 0;
++		*o = oe.writable ? MAX_XFER : 0;
 +		return 0;
 +	case DKIOCGETMAXSEGMENTCOUNTREAD:
 +	case DKIOCGETMAXSEGMENTCOUNTWRITE:
@@ -501,9 +564,12 @@ index 0000000..3714b3d
 +}
 +
 +static int
-+onclite_emmc_write(__unused dev_t dev, __unused struct uio *uio, __unused int ioflag)
++onclite_emmc_write(dev_t dev, struct uio *uio, __unused int ioflag)
 +{
-+	return EROFS;
++	if (!oe.writable) {
++		return EROFS;
++	}
++	return physio(onclite_emmc_strategy, NULL, dev, B_WRITE, minphys, uio, SECTOR);
 +}
 +
 +static const struct bdevsw onclite_emmc_bdevsw = {
@@ -580,10 +646,14 @@ index 0000000..3714b3d
 +	oe.bdev = makedev(oe.bmajor, 0);
 +	devfs_make_node(oe.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "emmcroot0");
 +	devfs_make_node(makedev(oe.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
++	/* Only now, with the partition bounds known, can writes be allowed (boot-arg emmcrw=1). */
++	uint32_t rw = 0;
++	PE_parse_boot_argn("emmcrw", &rw, sizeof(rw));
++	oe.writable = (rw == 1);
 +	oe.ready = true;
 +	oe.stage = 7;
-+	printf("ONCLITE eMMC: \"%s\" first sector %#llx, %llu MiB, read-only, /dev/emmcroot0\n",
-+	    want, oe.first, oe.nsect * SECTOR >> 20);
++	printf("ONCLITE eMMC: \"%s\" first sector %#llx, %llu MiB, %s, /dev/emmcroot0\n",
++	    want, oe.first, oe.nsect * SECTOR >> 20, oe.writable ? "read-write" : "read-only");
 +	return 0;
 +}
 +
