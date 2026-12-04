@@ -58,6 +58,14 @@ Conclusion de l'essai 2→3 : les pilotes sweet/topaz actifs par défaut (SweetF
 
 Séquence qui marche (test9/main.c) : GCC SDCC1 BCR reset, AHB + APPS CBCR, RCG = CXO 19,2 MHz ; vendor func (hc+0x10c) = 0xA1C ; core+0x78 |= bit0 | bit13 ; SDHCI RESET_ALL ; PWRCTL (core+0xdc/e0/e4/e8) clear/ack, mask 0xF ; vendor caps (hc+0x11c) |= 1,8 V ; puissance 1,8 V (0x0A puis 0x0B) puis attente d'une demande PWRCTL (bits 0-3 : Linux bit 1 = BUS_ON) et ack (bit 0 bus, bit 2 IO) ; bus 1 bit, 400 kHz (diviseur SDHCI 24) ; CMD0, CMD1 (0x40FF8080) jusqu'à OCR prêt, CMD2, CMD3 (RCA 2), CMD7, CMD13, CMD17 PIO.
 
+### Pilote eMMC dans XNU (2026-12-05)
+
+Patch `0991-onclite-emmc` (`bsd/dev/onclite_emmc.c`, hook `IOFindBSDRoot`, ADT `/onclite-emmc`), run 47445144008.
+Lecture seule, PIO CMD17/CMD18, 19,2 MHz bus 1 bit ; partition `emmcroot=` (défaut `userdata`) → `/dev/emmcroot0`, racine `rd=emmcroot0`.
+Auto-test `emmctest` (durée avant reset PS_HOLD = 5 s + 15 s × étape) :
+étalonnage `emmctest=2` **70 s**, test `emmctest=1` **178 s** ⇒ **étape 7 : le noyau XNU initialise l'eMMC, lit la GPT, trouve `userdata` et publie `/dev/emmcroot0`**.
+Note : depuis le noyau, le reset fiable est PS_HOLD (PSCI SYSTEM_RESET revient sans effet sur ce SoC).
+
 ## Prochaines étapes (mises à jour)
 
 Fait : 1 (16K Gold), 2 (shim), 3 (noyau ios-topaz + GICv2), 4 (démarrage depuis la RAM jusqu'à PID 1).
