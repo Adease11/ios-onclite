@@ -281,6 +281,12 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False, oncl
         # silent reboot ~30 s after "Serial requested"). No disp0 / wlan until it has an onclite path.
         arm_io.children = [c for c in arm_io.children
                            if dict((k, v) for k, f, v in c.props).get('name') not in (b'disp0\0', b'wlan\0')]
+    # bsd/dev/onclite_emmc.c: SDCC1 MSM core (SDHCI at +0x900) and its GCC page, absolute physical
+    onclite_emmc = node('onclite-emmc', [
+        ph(),
+        ('compatible', cstr('qcom,sdhci-msm-v4')),
+        ('reg', u64(0x07824000, 0x1000, 0x01842000, 0x1000)),
+    ])
     return node('device-tree', [
         ph(),
         ('compatible', cstr('D22AP') + cstr('iPhone10,3') + board + cstr('AppleARM')),
@@ -290,7 +296,8 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False, oncl
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product + ([] if qemu or onclite else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons] + product +
+       ([onclite_emmc] if onclite else [] if qemu else [ufs]))
 
 
 if __name__ == '__main__':

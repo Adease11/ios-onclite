@@ -1,0 +1,662 @@
+From: onclite
+Subject: [PATCH] onclite: read-only eMMC root device for the Redmi 7 (SDM632)
+
+bsd/dev/onclite_emmc.c redoes LK's SDCC1 bring-up (LK puts the eMMC to sleep and turns
+the SDHCI mode off before it starts a kernel) and exposes one GPT partition (emmcroot=,
+default userdata) as /dev/emmcroot0, polled PIO, read-only. rd=emmcroot0 roots on it.
+boot-arg emmctest=1/2: self-test that encodes the bring-up stage in the time before a
+PS_HOLD reset (read from the PC, no screen photo needed). Needs the ADT node /onclite-emmc.
+---
+diff --git a/bsd/conf/files b/bsd/conf/files
+index c2864ab..32e10f9 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -105,6 +105,7 @@ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
+ bsd/dev/sweet_ufs.c			standard
++bsd/dev/onclite_emmc.c			standard
+ bsd/dev/redwood_sta.c		standard
+ bsd/dev/redwood_net.c		standard
+ bsd/dev/redwood_apple80211.c	standard
+diff --git a/bsd/dev/onclite_emmc.c b/bsd/dev/onclite_emmc.c
+new file mode 100644
+index 0000000..3714b3d
+--- /dev/null
++++ b/bsd/dev/onclite_emmc.c
+@@ -0,0 +1,604 @@
++/*
++ * onclite (Redmi 7, SDM632) internal eMMC root device, READ-ONLY.
++ *
++ * LK's target_uninit() leaves the SDCC1 host unusable before it jumps to a kernel (eMMC put to
++ * sleep with CMD7 + CMD5, SDHCI mode of the MSM core switched off), so this driver redoes LK's
++ * whole bring-up, as proven on the phone by onclite/test9:
++ *   GCC: SDCC1 block reset, AHB + APPS branches, APPS RCG = CXO 19.2 MHz
++ *   MSM core: vendor func 0xA1C, HC_MODE_EN | FF_CLK_SW_RST_DIS, SDHCI RESET_ALL,
++ *             power-control status cleared/acked, power IRQ mask 0xF, vendor caps 1.8 V
++ *   SDHCI: bus power 1.8 V + the MSM power-control handshake, 1-bit bus
++ *   eMMC: 400 kHz identification (CMD0, CMD1, CMD2, CMD3 RCA 2, CMD7), then 19.2 MHz
++ * Polled PIO, CMD17/CMD18 (+ auto CMD12), no DMA, no interrupts. It finds one GPT partition by
++ * name (boot-arg emmcroot=, default "userdata") and exposes it as the BSD disk emmcroot0
++ * (remmcroot0), 512-byte sectors. Root on it with rd=emmcroot0.
++ *
++ * NO WRITE PATH: no CMD24/25, no erase, no CMD6/SWITCH. Opening for write gives EROFS.
++ *
++ * Self-test without a screen photo (boot-arg emmctest): IOFindBSDRoot calls
++ * onclite_emmc_selftest() first. emmctest=1 brings the eMMC up, then waits 5 s + 15 s * stage and
++ * resets the SoC through PS_HOLD; the stage is read on the PC from the time until Android is back
++ * (onclite/tools/run-timed.ps1). emmctest=2 skips the bring-up (stage 0: calibration).
++ *   0 setup  1 (power handshake, not fatal)  2 CMD0  3 CMD1  4 CMD2/3/7  5 read  6 no GPT/partition
++ *   7 partition found and /dev/emmcroot0 registered
++ *
++ * Addresses from the ADT node /onclite-emmc: reg = <core 0x07824000 0x1000, GCC SDCC1 0x01842000
++ * 0x1000> (absolute physical; the SDHCI block is core + 0x900).
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/buf.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/errno.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void delay(int usec);
++
++/* GCC (page 0x01842000) */
++#define G_BCR           0x000
++#define G_CMD_RCGR      0x004
++#define G_CFG_RCGR      0x008
++#define G_APPS_CBCR     0x018
++#define G_AHB_CBCR      0x01c
++/* MSM core */
++#define C_HC_MODE       0x078
++#define C_PWR_STATUS    0x0dc
++#define C_PWR_MASK      0x0e0
++#define C_PWR_CLEAR     0x0e4
++#define C_PWR_CTL       0x0e8
++/* SDHCI (core + 0x900) */
++#define HC              0x900
++#define R_BLK           (HC + 0x04)
++#define R_ARG           (HC + 0x08)
++#define R_XFER_CMD      (HC + 0x0c)
++#define R_RESP0         (HC + 0x10)
++#define R_DATA          (HC + 0x20)
++#define R_PRESENT       (HC + 0x24)
++#define R_HOSTCTL       (HC + 0x28)
++#define R_PWR           (HC + 0x29)
++#define R_CLOCK         (HC + 0x2c)
++#define R_RESET         (HC + 0x2f)
++#define R_INT           (HC + 0x30)
++#define R_INT_EN        (HC + 0x34)
++#define R_CAPS          (HC + 0x40)
++#define V_FUNC          (HC + 0x10c)
++#define V_CAPS0         (HC + 0x11c)
++
++#define RCA             2u
++#define SECTOR          512u
++#define MAX_XFER        128u            /* sectors per CMD18 */
++
++static struct {
++	vm_offset_t core, gcc;
++	bool ready;
++	uint64_t first, nsect;          /* partition, in 512-byte sectors */
++	int bmajor, cmajor;
++	dev_t bdev;
++	int stage;
++} oe;
++
++static LCK_GRP_DECLARE(onclite_emmc_grp, "onclite_emmc");
++static LCK_MTX_DECLARE(onclite_emmc_lock, &onclite_emmc_grp);
++
++static inline uint32_t c_rd(uint32_t o) { return *(volatile uint32_t *)(oe.core + o); }
++static inline void c_wr(uint32_t o, uint32_t v) { *(volatile uint32_t *)(oe.core + o) = v; }
++static inline uint8_t c_rd8(uint32_t o) { return *(volatile uint8_t *)(oe.core + o); }
++static inline void c_wr8(uint32_t o, uint8_t v) { *(volatile uint8_t *)(oe.core + o) = v; }
++static inline uint32_t g_rd(uint32_t o) { return *(volatile uint32_t *)(oe.gcc + o); }
++static inline void g_wr(uint32_t o, uint32_t v) { *(volatile uint32_t *)(oe.gcc + o) = v; }
++
++/* poll until (c_rd(off) & mask) == want or timeout_us elapses; returns 0 on success */
++static int
++wait_bits(uint32_t off, uint32_t mask, uint32_t want, uint32_t timeout_us)
++{
++	for (uint32_t t = 0; t < timeout_us; t += 10) {
++		if ((c_rd(off) & mask) == want) {
++			return 0;
++		}
++		delay(10);
++	}
++	return ETIMEDOUT;
++}
++
++static uint32_t
++send_cmd(uint32_t cmdreg, uint32_t arg, bool busy, uint32_t *resp)
++{
++	if (wait_bits(R_PRESENT, 1, 0, 1000000)) {
++		return 0xdead0011;
++	}
++	c_wr(R_INT, 0xffffffffu);
++	c_wr(R_ARG, arg);
++	c_wr(R_XFER_CMD, cmdreg << 16);
++	uint32_t st = 0;
++	for (uint32_t t = 0; !((st = c_rd(R_INT)) & ((1u << 0) | (1u << 15))); t += 10) {
++		if (t > 1000000) {
++			return 0xdead0012;
++		}
++		delay(10);
++	}
++	if (st & (1u << 15)) {
++		return st;
++	}
++	if (resp) {
++		*resp = c_rd(R_RESP0);
++	}
++	if (busy) {
++		for (uint32_t t = 0; !((st = c_rd(R_INT)) & ((1u << 1) | (1u << 15))); t += 10) {
++			if (t > 2000000) {
++				return 0xdead0013;
++			}
++			delay(10);
++		}
++		if (st & (1u << 15)) {
++			return st;
++		}
++	}
++	c_wr(R_INT, 0xffffffffu);
++	return 0;
++}
++
++/* PIO read of count (1..MAX_XFER) sectors at device sector lba into dst. 0 or a status code. */
++static uint32_t
++read_sectors(uint64_t lba, uint32_t count, uint8_t *dst)
++{
++	if (count == 0 || count > MAX_XFER || lba > 0xffffffffull) {
++		return 0xdead00ff;
++	}
++	if (wait_bits(R_PRESENT, 3, 0, 1000000)) {
++		return 0xdead0001;
++	}
++	c_wr(R_INT, 0xffffffffu);
++	c_wr(R_BLK, (count << 16) | SECTOR);
++	c_wr(R_ARG, (uint32_t)lba);
++	if (count == 1) {
++		/* CMD17, data, idx + crc check, R1; read, block count enable */
++		c_wr(R_XFER_CMD, (0x113au << 16) | 0x12);
++	} else {
++		/* CMD18; read, multi-block, auto CMD12, block count enable */
++		c_wr(R_XFER_CMD, (0x123au << 16) | 0x36);
++	}
++	uint32_t st;
++	for (uint32_t b = 0; b < count; b++) {
++		for (uint32_t t = 0; !((st = c_rd(R_INT)) & ((1u << 5) | (1u << 15))); t += 5) {
++			if (t > 2000000) {
++				return 0xdead0002;
++			}
++			delay(5);
++		}
++		if (st & (1u << 15)) {
++			return st;
++		}
++		c_wr(R_INT, 1u << 5);
++		uint32_t w[SECTOR / 4];
++		for (uint32_t i = 0; i < SECTOR / 4; i++) {
++			w[i] = c_rd(R_DATA);
++		}
++		memcpy(dst + (size_t)b * SECTOR, w, SECTOR);
++	}
++	for (uint32_t t = 0; !((st = c_rd(R_INT)) & ((1u << 1) | (1u << 15))); t += 10) {
++		if (t > 1000000) {
++			return 0xdead0003;
++		}
++		delay(10);
++	}
++	c_wr(R_INT, 0xffffffffu);
++	return (st & (1u << 15)) ? st : 0;
++}
++
++static void
++set_clock(uint32_t div)
++{
++	/* 10-bit divider: SDCLK = base / (2 * div), div 0 = base (19.2 MHz from the GCC RCG) */
++	c_wr(R_CLOCK, (c_rd(R_CLOCK) & 0xff0000u) & ~4u);
++	c_wr(R_CLOCK, (0xeu << 16) | ((div & 0xff) << 8) | (((div >> 8) & 3) << 6) | 1u);
++	(void)wait_bits(R_CLOCK, 2, 2, 100000);
++	c_wr(R_CLOCK, c_rd(R_CLOCK) | 4u);
++	delay(1000);
++}
++
++static int
++emmc_bringup(void)
++{
++	uint32_t r = 0, e;
++
++	oe.stage = 0;
++	/* GCC */
++	g_wr(G_BCR, g_rd(G_BCR) | 1u);
++	delay(2000);
++	g_wr(G_BCR, g_rd(G_BCR) & ~1u);
++	delay(2000);
++	g_wr(G_AHB_CBCR, g_rd(G_AHB_CBCR) | 1u);
++	g_wr(G_CFG_RCGR, 0);                                    /* CXO, bypass: 19.2 MHz */
++	g_wr(G_CMD_RCGR, g_rd(G_CMD_RCGR) | 3u);                /* ROOT_EN + UPDATE */
++	for (int i = 0; i < 1000 && (g_rd(G_CMD_RCGR) & 1u); i++) {
++		delay(10);
++	}
++	g_wr(G_APPS_CBCR, g_rd(G_APPS_CBCR) | 1u);
++	for (int i = 0; i < 1000 && ((g_rd(G_APPS_CBCR) | g_rd(G_AHB_CBCR)) & (1u << 31)); i++) {
++		delay(10);
++	}
++	if ((g_rd(G_APPS_CBCR) | g_rd(G_AHB_CBCR)) & (1u << 31)) {
++		printf("ONCLITE eMMC: SDCC1 clocks stay off (apps %#x ahb %#x)\n", g_rd(G_APPS_CBCR), g_rd(G_AHB_CBCR));
++		return ENXIO;
++	}
++
++	/* MSM core + SDHCI reset */
++	oe.stage = 1;
++	c_wr(V_FUNC, 0xa1c);
++	c_wr(C_HC_MODE, c_rd(C_HC_MODE) | 1u | (1u << 13));
++	c_wr8(R_RESET, 1);
++	for (int i = 0; i < 10000 && (c_rd8(R_RESET) & 1); i++) {
++		delay(10);
++	}
++	uint32_t st = c_rd(C_PWR_STATUS);
++	c_wr(C_PWR_CLEAR, st);
++	c_wr(C_PWR_CTL, c_rd(C_PWR_CTL) | ((st & 3) ? 1u : 0) | ((st & 0xc) ? 4u : 0));
++	c_wr(C_PWR_MASK, 0xf);
++	c_wr(V_CAPS0, c_rd(R_CAPS) | 0x04000000u);
++	c_wr8(R_PWR, 5 << 1);                                   /* 1.8 V */
++	c_wr8(R_PWR, (5 << 1) | 1);                             /* bus power on */
++	st = 0;
++	for (int i = 0; i < 100000 && !((st = c_rd(C_PWR_STATUS)) & 0xfu); i++) {
++		delay(10);
++	}
++	c_wr(C_PWR_CLEAR, st);
++	c_wr(C_PWR_CTL, ((st & 3) ? 1u : 0) | ((st & 0xc) ? 4u : 0));
++	printf("ONCLITE eMMC: power-control status %#x\n", st);
++	delay(10000);
++	c_wr8(R_HOSTCTL, c_rd8(R_HOSTCTL) & ~((1u << 1) | (1u << 2) | (1u << 5)));   /* 1-bit, no HS */
++	set_clock(24);                                          /* 400 kHz */
++	c_wr(R_INT_EN, 0xffff00ffu);
++
++	/* card identification */
++	oe.stage = 2;
++	if ((e = send_cmd(0x0000, 0, false, NULL))) {
++		printf("ONCLITE eMMC: CMD0 %#x\n", e);
++		return EIO;
++	}
++	delay(2000);
++	oe.stage = 3;
++	for (int i = 0; i < 400; i++) {
++		e = send_cmd((1u << 8) | 0x02, 0x40ff8080u, false, &r);
++		if (e || (r & 0x80000000u)) {
++			break;
++		}
++		delay(5000);
++	}
++	if (e || !(r & 0x80000000u)) {
++		printf("ONCLITE eMMC: CMD1 %#x ocr %#x\n", e, r);
++		return EIO;
++	}
++	oe.stage = 4;
++	if ((e = send_cmd((2u << 8) | 0x08 | 0x01, 0, false, &r)) ||
++	    (e = send_cmd((3u << 8) | 0x18 | 0x02, RCA << 16, false, &r)) ||
++	    (e = send_cmd((7u << 8) | 0x18 | 0x03, RCA << 16, true, &r))) {
++		printf("ONCLITE eMMC: CMD2/3/7 %#x\n", e);
++		return EIO;
++	}
++	set_clock(0);                                           /* 19.2 MHz, default speed, 1-bit */
++	oe.stage = 5;
++	return 0;
++}
++
++static int
++find_partition(const char *want)
++{
++	uint8_t blk[SECTOR];
++	uint32_t e = read_sectors(1, 1, blk);
++	if (e) {
++		printf("ONCLITE eMMC: reading the GPT header failed: %#x\n", e);
++		return EIO;
++	}
++	oe.stage = 6;
++	if (memcmp(blk, "EFI PART", 8) != 0) {
++		printf("ONCLITE eMMC: no GPT\n");
++		return ENXIO;
++	}
++	uint64_t entry_lba;
++	uint32_t nent, esz;
++	memcpy(&entry_lba, blk + 72, 8);
++	memcpy(&nent, blk + 80, 4);
++	memcpy(&esz, blk + 84, 4);
++	if (esz != 128 || nent == 0 || nent > 256) {
++		printf("ONCLITE eMMC: unsupported GPT entries %u x %u\n", nent, esz);
++		return ENXIO;
++	}
++	for (uint32_t s = 0; s < (nent * esz + SECTOR - 1) / SECTOR; s++) {
++		if ((e = read_sectors(entry_lba + s, 1, blk))) {
++			printf("ONCLITE eMMC: reading GPT entries failed: %#x\n", e);
++			return EIO;
++		}
++		for (uint32_t i = 0; i < SECTOR / esz; i++) {
++			const uint8_t *en = blk + i * esz;
++			char name[37];
++			unsigned c;
++			for (c = 0; c < 36; c++) {
++				uint16_t ch = (uint16_t)(en[56 + 2 * c] | en[57 + 2 * c] << 8);
++				if (ch == 0 || ch > 0x7f) {
++					break;
++				}
++				name[c] = (char)ch;
++			}
++			name[c] = 0;
++			if (strcmp(name, want) != 0) {
++				continue;
++			}
++			uint64_t first, last;
++			memcpy(&first, en + 32, 8);
++			memcpy(&last, en + 40, 8);
++			if (last < first) {
++				return ENXIO;
++			}
++			oe.first = first;
++			oe.nsect = last - first + 1;
++			return 0;
++		}
++	}
++	printf("ONCLITE eMMC: no GPT partition named \"%s\"\n", want);
++	return ENOENT;
++}
++
++static int
++onclite_emmc_open(__unused dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
++{
++	if (!oe.ready) {
++		return ENXIO;
++	}
++	return (flags & FWRITE) ? EROFS : 0;
++}
++
++static int
++onclite_emmc_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static void
++onclite_emmc_strategy(buf_t bp)
++{
++	int error = 0;
++	caddr_t vaddr = NULL;
++	uint64_t off = (uint64_t)buf_blkno(bp) * SECTOR;
++	uint32_t count = buf_count(bp);
++	uint64_t part_bytes = oe.nsect * SECTOR;
++
++	buf_setresid(bp, count);
++	if (!(buf_flags(bp) & B_READ)) {
++		error = EROFS;
++		goto done;
++	}
++	if ((off % SECTOR) || (count % SECTOR) || off > part_bytes || count > part_bytes - off) {
++		error = EINVAL;
++		goto done;
++	}
++	if (count == 0) {
++		goto done;
++	}
++	if (buf_map(bp, &vaddr)) {
++		error = EIO;
++		goto done;
++	}
++	lck_mtx_lock(&onclite_emmc_lock);
++	for (uint32_t done = 0; done < count;) {
++		uint32_t n = MIN((count - done) / SECTOR, MAX_XFER);
++		uint32_t e = read_sectors(oe.first + (off + done) / SECTOR, n, (uint8_t *)vaddr + done);
++		if (e) {
++			printf("ONCLITE eMMC: read of %u sectors at %#llx failed: %#x\n", n,
++			    oe.first + (off + done) / SECTOR, e);
++			error = EIO;
++			break;
++		}
++		done += n * SECTOR;
++		buf_setresid(bp, count - done);
++	}
++	lck_mtx_unlock(&onclite_emmc_lock);
++	buf_unmap(bp);
++done:
++	if (error) {
++		buf_seterror(bp, error);
++	}
++	buf_biodone(bp);
++}
++
++static int
++onclite_emmc_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
++    __unused struct proc *p, __unused int is_char)
++{
++	uint32_t *f = (uint32_t *)data;
++	uint64_t *o = (uint64_t *)data;
++
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		*f = SECTOR;
++		return 0;
++	case DKIOCSETBLOCKSIZE:
++		return (*f == SECTOR) ? 0 : EINVAL;
++	case DKIOCGETBLOCKCOUNT:
++		*o = oe.nsect;
++		return 0;
++	case DKIOCISWRITABLE:
++		*f = 0;
++		return 0;
++	case DKIOCSYNCHRONIZE:
++	case DKIOCSYNCHRONIZECACHE:
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++		*o = MAX_XFER;
++		return 0;
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++		*o = 0;
++		return 0;
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++	case DKIOCGETMAXSEGMENTCOUNTWRITE:
++		*o = 1;
++		return 0;
++	default:
++		return ENOTTY;
++	}
++}
++
++static int
++onclite_emmc_bioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return onclite_emmc_ioctl(dev, cmd, data, flag, p, 0);
++}
++
++static int
++onclite_emmc_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return onclite_emmc_ioctl(dev, cmd, data, flag, p, 1);
++}
++
++static int
++onclite_emmc_psize(__unused dev_t dev)
++{
++	return oe.ready ? (int)MIN(oe.nsect, INT_MAX) : -1;
++}
++
++static int
++onclite_emmc_read(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return physio(onclite_emmc_strategy, NULL, dev, B_READ, minphys, uio, SECTOR);
++}
++
++static int
++onclite_emmc_write(__unused dev_t dev, __unused struct uio *uio, __unused int ioflag)
++{
++	return EROFS;
++}
++
++static const struct bdevsw onclite_emmc_bdevsw = {
++	.d_open     = onclite_emmc_open,
++	.d_close    = onclite_emmc_close,
++	.d_strategy = onclite_emmc_strategy,
++	.d_ioctl    = onclite_emmc_bioctl,
++	.d_dump     = eno_dump,
++	.d_psize    = onclite_emmc_psize,
++	.d_type     = D_DISK,
++};
++
++static const struct cdevsw onclite_emmc_cdevsw = {
++	.d_open       = onclite_emmc_open,
++	.d_close      = onclite_emmc_close,
++	.d_read       = onclite_emmc_read,
++	.d_write      = onclite_emmc_write,
++	.d_ioctl      = onclite_emmc_cioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = D_DISK,
++};
++
++static int
++onclite_emmc_init(void)
++{
++	DTEntry node;
++	uint64_t const *reg = NULL;
++	unsigned int size = 0;
++	char want[64] = "userdata";
++	int error;
++
++	if (oe.ready) {
++		return 0;
++	}
++	if (SecureDTLookupEntry(NULL, "/onclite-emmc", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
++	    size < 4 * sizeof(uint64_t)) {
++		printf("ONCLITE eMMC: no /onclite-emmc node in the device tree\n");
++		return ENXIO;
++	}
++	PE_parse_boot_argn("emmcroot", want, sizeof(want));
++	if (!oe.core) {
++		oe.core = ml_io_map(reg[0], reg[1]);
++		oe.gcc = ml_io_map(reg[2], reg[3]);
++	}
++	if (!oe.core || !oe.gcc) {
++		return ENOMEM;
++	}
++	lck_mtx_lock(&onclite_emmc_lock);
++	error = emmc_bringup();
++	if (!error) {
++		error = find_partition(want);
++	}
++	lck_mtx_unlock(&onclite_emmc_lock);
++	if (error) {
++		printf("ONCLITE eMMC: bring-up failed at stage %d: %d\n", oe.stage, error);
++		return error;
++	}
++	oe.bmajor = bdevsw_add(-1, &onclite_emmc_bdevsw);
++	if (oe.bmajor < 0) {
++		return ENXIO;
++	}
++	oe.cmajor = cdevsw_add_with_bdev(-1, &onclite_emmc_cdevsw, oe.bmajor);
++	if (oe.cmajor < 0) {
++		return ENXIO;
++	}
++	oe.bdev = makedev(oe.bmajor, 0);
++	devfs_make_node(oe.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "emmcroot0");
++	devfs_make_node(makedev(oe.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "remmcroot0");
++	oe.ready = true;
++	oe.stage = 7;
++	printf("ONCLITE eMMC: \"%s\" first sector %#llx, %llu MiB, read-only, /dev/emmcroot0\n",
++	    want, oe.first, oe.nsect * SECTOR >> 20);
++	return 0;
++}
++
++/* Root device for rd=emmcroot0 (IOFindBSDRoot). */
++int onclite_emmc_rootdev(dev_t *dev);
++int
++onclite_emmc_rootdev(dev_t *dev)
++{
++	int error = onclite_emmc_init();
++	if (error) {
++		return error;
++	}
++	*dev = oe.bdev;
++	return 0;
++}
++
++/* boot-arg emmctest (see the top of this file). Called by IOFindBSDRoot before anything else. */
++void onclite_emmc_selftest(void);
++void
++onclite_emmc_selftest(void)
++{
++	uint32_t test = 0;
++	if (!PE_parse_boot_argn("emmctest", &test, sizeof(test)) || test == 0) {
++		return;
++	}
++	if (test == 1) {
++		(void)onclite_emmc_init();
++	} else {
++		oe.stage = 0;
++	}
++	uint32_t secs = 5 + 15 * (uint32_t)oe.stage;
++	printf("ONCLITE eMMC: self-test stage %d, reset in %u s\n", oe.stage, secs);
++	for (uint32_t i = 0; i < secs * 10; i++) {
++		delay(100000);
++	}
++	/* PS_HOLD low: the reset that works on this SoC (PSCI SYSTEM_RESET returns) */
++	vm_offset_t pshold = ml_io_map(0x004ab000, 0x1000);
++	if (pshold) {
++		*(volatile uint32_t *)pshold = 0;
++	}
++	for (;;) {
++		delay(1000000);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index e6c74aa..752cefd 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -768,6 +768,26 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ //
++//	onclite (Redmi 7): eMMC self-test (boot-arg emmctest, bsd/dev/onclite_emmc.c) and root on a
++//	GPT partition of the internal eMMC (rd=emmcroot0), read-only.
++//
++	{
++		extern void onclite_emmc_selftest(void);
++		onclite_emmc_selftest();
++	}
++	if (strcmp(rdBootVar, "emmcroot0") == 0) {
++		extern int onclite_emmc_rootdev(dev_t *dev);
++		OSSafeReleaseNULL(matching);
++		int emmc_error = onclite_emmc_rootdev(root);
++		if (emmc_error) {
++			panic("IOFindBSDRoot: onclite eMMC root %s unavailable: %d", rdBootVar, emmc_error);
++		}
++		strlcpy(rootName, rdBootVar, rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		goto iofrootx;
++	}
++//
+ //	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
+ //
+ 	if (strcmp(rdBootVar, "ufsroot0") == 0) {
