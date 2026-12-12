@@ -22,10 +22,10 @@ index c2864ab..32e10f9 100644
  bsd/dev/redwood_apple80211.c	standard
 diff --git a/bsd/dev/onclite_emmc.c b/bsd/dev/onclite_emmc.c
 new file mode 100644
-index 0000000..d284cf1
+index 0000000..c2ff0f9
 --- /dev/null
 +++ b/bsd/dev/onclite_emmc.c
-@@ -0,0 +1,748 @@
+@@ -0,0 +1,764 @@
 +/*
 + * onclite (Redmi 7, SDM632) internal eMMC root device, READ-ONLY.
 + *
@@ -553,6 +553,8 @@ index 0000000..d284cf1
 +		goto done;
 +	}
 +	lck_mtx_lock(&onclite_emmc_lock);
++	/* throughput log: one line per 16 MiB read, with the time since the previous line */
++	static uint64_t rd_bytes, rd_mark_bytes, rd_mark_t, rd_ops;
 +	for (uint32_t done = 0; done < count;) {
 +		uint32_t n = MIN((count - done) / SECTOR, MAX_XFER);
 +		uint64_t lba = oe.first + (off + done) / SECTOR;
@@ -565,6 +567,20 @@ index 0000000..d284cf1
 +		}
 +		done += n * SECTOR;
 +		buf_setresid(bp, count - done);
++		if (rd) {
++			rd_bytes += (uint64_t)n * SECTOR;
++			rd_ops++;
++			if (rd_bytes - rd_mark_bytes >= (16u << 20)) {
++				uint64_t now = mach_absolute_time(), ns = 0;
++				if (rd_mark_t) {
++					absolutetime_to_nanoseconds(now - rd_mark_t, &ns);
++				}
++				printf("ONCLITE eMMC: %llu MiB read, %llu requests, last 16 MiB in %llu ms\n",
++				    rd_bytes >> 20, rd_ops, ns / 1000000);
++				rd_mark_bytes = rd_bytes;
++				rd_mark_t = now;
++			}
++		}
 +	}
 +	lck_mtx_unlock(&onclite_emmc_lock);
 +	buf_unmap(bp);
