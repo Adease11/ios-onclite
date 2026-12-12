@@ -66,6 +66,15 @@ Auto-test `emmctest` (durée avant reset PS_HOLD = 5 s + 15 s × étape) :
 étalonnage `emmctest=2` **70 s**, test `emmctest=1` **178 s** ⇒ **étape 7 : le noyau XNU initialise l'eMMC, lit la GPT, trouve `userdata` et publie `/dev/emmcroot0`**.
 Note : depuis le noyau, le reset fiable est PS_HOLD (PSCI SYSTEM_RESET revient sans effet sur ce SoC).
 
+### Racine iOS sur l'eMMC (2026-12-12)
+
+- Racine : iPhone X iOS 16.7.16 (20H392), `tools/mkiosroot.sh` (OS 087-86698-044, SystemOS 087-86593-047, AppOS 087-86715-047) + `tools/sweet-root-tweaks.py` ; HFS+ journalisé 16 Go (12 Go utilisés), `onclite/tools/build-root.sh`.
+  WSL : noyau 6.18.58.1 sans HFS+ → `hfsplus.ko` compilé depuis `microsoft/WSL2-Linux-Kernel` tag `linux-msft-wsl-6.18.58.1` (`onclite/tools/wsl-hfsplus.sh`) ; apfs-fuse compilé (GCC 15 : `#include <cstdint>` dans PList.h).
+- Flash (**Android effacé, accord de l'utilisateur**) : `fastboot -S 256M flash userdata ios16-root.simg` (47 blocs, 1190 s). Sans `-S`, fastboot envoie un bloc de 3,4 Go et LK casse la liaison USB ; après chaque longue écriture la liaison se bloque : Power + Volume bas pour relancer le bootloader.
+- Noyau run 47447662001 (0991 avec écriture bornée), image `ios-emmc-boot.img` : `rd=emmcroot0 emmcrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1` + pilotes topaz coupés, cpus=1.
+- `fastboot reboot recovery` est ignoré (démarre Android) : recovery par **Power + Volume haut**.
+- **Résultat : launchd d'iOS démarre depuis l'eMMC et lance les services (`exec xpcproxy` en rafale à l'écran).** Pas d'interface : `disp0` (SweetFramebuffer) est retiré tant qu'il n'a pas de chemin onclite.
+
 ## Prochaines étapes (mises à jour)
 
 Fait : 1 (16K Gold), 2 (shim), 3 (noyau ios-topaz + GICv2), 4 (démarrage depuis la RAM jusqu'à PID 1).
