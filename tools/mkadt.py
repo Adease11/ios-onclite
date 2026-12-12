@@ -221,8 +221,10 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False, oncl
             # --native: present the real 1080x2400 panel (needed for direct MDP scanout,
             # which must match the canvas: sweetfb_native=1 with a 1125x2436 canvas makes
             # backboardd ask for a hardware scaler that does not exist)
-            ('canvas-width', u32(1080 if native else 1125)),
-            ('canvas-height', u32(2400 if native else 2436)),
+            # onclite: always the real 720x1520 panel (boot with sweetfb_native=1): the iPhone X
+            # canvas cannot be shown on it without a scaler, and display-scale is 2 (360x760 points)
+            ('canvas-width', u32(ONC_FB_W if onclite else 1080 if native else 1125)),
+            ('canvas-height', u32(ONC_FB_H if onclite else 2400 if native else 2436)),
         ])])
 
     fb, fb_size, fb_w, fb_h, fb_stride = ((ONC_FB, ONC_FB_SIZE, ONC_FB_W, ONC_FB_H, ONC_FB_STRIDE) if onclite
@@ -276,11 +278,10 @@ def build(seed=None, qemu=False, highmem=False, native=False, midmem=False, oncl
                                 u32(2) if k == 'display-scale' else
                                 cstr('onclite-shim') if k in ('firmware-version', 'system-firmware-version') else v))
                         for k, f, v in chosen.props]
-        # SweetFramebuffer (AppleCLCD, matched by disp0) pokes the topaz MDP/DSI/Adreno at fixed
-        # addresses (0x5e0xxxx) unconditionally: on SDM632 that resets the SoC (onclite run 2:
-        # silent reboot ~30 s after "Serial requested"). No disp0 / wlan until it has an onclite path.
+        # disp0 (AppleCLCD) stays: patch 0992 gives SweetFramebuffer an onclite path (MDP5 RGB0, no
+        # topaz MDP/DSI/Adreno pokes, which reset the SDM632). No wlan: no Wi-Fi driver yet.
         arm_io.children = [c for c in arm_io.children
-                           if dict((k, v) for k, f, v in c.props).get('name') not in (b'disp0\0', b'wlan\0')]
+                           if dict((k, v) for k, f, v in c.props).get('name') not in (b'wlan\0',)]
     # bsd/dev/onclite_emmc.c: SDCC1 MSM core (SDHCI at +0x900) and its GCC page, absolute physical
     onclite_emmc = node('onclite-emmc', [
         ph(),
