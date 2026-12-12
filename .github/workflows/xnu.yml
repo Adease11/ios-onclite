@@ -72,6 +72,7 @@ jobs:
         # source builds). No auto-update, only what the image lacks, and a time limit.
         timeout-minutes: 20
         env:
+          GH_TOKEN: ${{ github.token }}
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
@@ -83,7 +84,27 @@ jobs:
           if ! /usr/local/bin/bash -c '[ "${BASH_VERSINFO[0]}" -ge 4 ]' 2>/dev/null &&
              ! /opt/homebrew/bin/bash -c '[ "${BASH_VERSINFO[0]}" -ge 4 ]' 2>/dev/null; then need="$need bash"; fi
           echo "installing:${need:- nothing}"
-          [ -z "$need" ] || brew install $need
+          # Homebrew builds no Intel bottles since Sep 2026 (gum/ccache pulled go, llvm, python... from
+          # source): take the projects' own release binaries, and build bash (no dependencies).
+          asset() {   # repo, name suffix -> download URL of the latest release asset
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$1/releases/latest" |
+              python3 -c 'import json,sys; s=sys.argv[1]; print([a["browser_download_url"] for a in json.load(sys.stdin)["assets"] if a["name"].endswith(s)][0])' "$2"
+          }
+          for f in $need; do
+            case $f in
+            gum)
+              mkdir -p /tmp/gum && curl -fsSL "$(asset charmbracelet/gum Darwin_x86_64.tar.gz)" | tar xz -C /tmp/gum
+              sudo install -m 755 "$(find /tmp/gum -name gum -type f | head -1)" /usr/local/bin/gum ;;
+            ccache)
+              mkdir -p /tmp/ccache && curl -fsSL "$(asset ccache/ccache darwin.tar.gz)" | tar xz -C /tmp/ccache
+              sudo install -m 755 "$(find /tmp/ccache -name ccache -type f | head -1)" /usr/local/bin/ccache ;;
+            bash)
+              curl -fsSL https://ftp.gnu.org/gnu/bash/bash-5.2.37.tar.gz | tar xz -C /tmp
+              (cd /tmp/bash-5.2.37 && ./configure --prefix=/usr/local --silent >/dev/null && make -j"$(sysctl -n hw.ncpu)" -s >/dev/null && sudo make install >/dev/null) ;;
+            *) brew install "$f" ;;
+            esac
+          done
+          gum --version; ccache --version | head -1; /usr/local/bin/bash --version | head -1
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
