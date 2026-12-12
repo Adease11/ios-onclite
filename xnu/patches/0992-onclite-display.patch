@@ -8,7 +8,7 @@ MDP5 pipe RGB0 (0x01a15000, already a8r8g8b8 from the shim) latched by CTL0 (0x0
 flush 0x20008, and leave DSI/INTF/Adreno alone. Same flip/compose paths as topaz.
 ---
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index 1d3ee17..002a904 100644
+index 1d3ee17..e802c8a 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -35,6 +35,7 @@
@@ -64,7 +64,7 @@ index 1d3ee17..002a904 100644
 +	if (fOnclite) {
 +		fVig0 = (volatile uint32_t *)ml_io_map(0x01a15000, 0x1000);
 +		fCtl0 = (volatile uint32_t *)ml_io_map(0x01a02000, 0x1000);
-+		fFlushBits = 0x20008;           /* CTL + RGB0 */
++		fFlushBits = 0x8;               /* RGB0 only, as in onclite test4 */
 +		fDsi = NULL;
 +		IOLog("SWEET FB: onclite MDP5 RGB0 scanout (src %#x stride %u fmt %#x)\n",
 +		    fVig0 ? fVig0[0x14 / 4] : 0, fVig0 ? fVig0[0x24 / 4] : 0, fVig0 ? fVig0[0x30 / 4] : 0);
@@ -98,12 +98,20 @@ index 1d3ee17..002a904 100644
  			IODelay(100);                           /* until the MDP has latched it */
  		}
  		absolutetime_to_nanoseconds(mach_absolute_time() - waited, &wns);
-@@ -946,7 +979,7 @@ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride)
+@@ -946,7 +979,15 @@ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride)
  	fVig0[0x14 / 4] = (uint32_t)pa;
  	fVig0[0x24 / 4] = stride;
  	__asm__ volatile("dsb sy" ::: "memory");
 -	fCtl0[0x18 / 4] = 0x20001;      /* flush VIG0 + CTL: latched at the next vsync */
-+	fCtl0[0x18 / 4] = fFlushBits;   /* flush the pipe + CTL: latched at the next vsync */
++	if (fOnclite) {
++		/* the panel's CTL is not known: as in onclite test4 (which worked), flush CTL0, CTL1 and CTL2
++		 * (0x2000, 0x2200, 0x2400: offsets 0, 0x200, 0x400 of the mapped page) with the RGB0 bit only */
++		fCtl0[0x018 / 4] = fFlushBits;
++		fCtl0[0x218 / 4] = fFlushBits;
++		fCtl0[0x418 / 4] = fFlushBits;
++	} else {
++		fCtl0[0x18 / 4] = fFlushBits;   /* flush the pipe + CTL: latched at the next vsync */
++	}
  	__asm__ volatile("dsb sy" ::: "memory");
  	fScanPhys = pa;
  	fScanStride = stride;
