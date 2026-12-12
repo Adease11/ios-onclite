@@ -78,7 +78,8 @@ Note : depuis le noyau, le reset fiable est PS_HOLD (PSCI SYSTEM_RESET revient s
 ### Affichage iOS (2026-12-12)
 
 Patch `0992-onclite-display` : `SweetFramebuffer` (AppleCLCD) reconnaît `xiaomi,onclite` et scanne par le pipe MDP5 RGB0 (0x01a15000), latché par CTL_FLUSH (0x01a02000 + 0x18) ; plus aucun accès aux adresses topaz (MDP 0x5e0xxxx, DSI, INTF, Adreno) qui faisaient redémarrer le SoC. ADT : `disp0` rétabli en 720×1520 ; boot-args `sweetfb_native=1 sweetfb_noconsole=1`.
-Run 49022461630 (image sans le flush CTL0-2) : log `SWEET FB: MDP VIG0 src 0x90001000 stride 2880`, puis **le logo Apple d'iOS s'affiche sur le téléphone** (confirmé par l'utilisateur) = backboardd dessine via AppleCLCD.
+Run 49022461630 (image sans le flush CTL0-2) : log `SWEET FB: MDP VIG0 src 0x90001000 stride 2880` (AppleCLCD démarre sans reset du SoC), puis le texte reste figé 2 min.
+**Correction** : un logo Apple est apparu, mais l'utilisateur précise qu'il s'agissait de l'image d'AVANT ce patch (sans `disp0`) : c'est donc le logo de la console vidéo du noyau XNU, pas l'interface d'iOS. Ne prouve pas que backboardd dessine. Reste à tester.
 Run 49025124239 : flush envoyé à CTL0, CTL1, CTL2 (comme test4), pas encore testé.
 CI : Homebrew ne construit plus de bouteilles Intel (sept. 2026) et bloquait le job ; `gum`/`ccache` viennent de leurs releases, `bash` est compilé (`xnu.yml`, étape Deps).
 
