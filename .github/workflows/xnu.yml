@@ -68,8 +68,22 @@ jobs:
           ls dxb/patches
 
       - name: Deps
+        # Dec 2026: this step hung for over an hour twice on macos-15-intel (brew's own update /
+        # source builds). No auto-update, only what the image lacks, and a time limit.
+        timeout-minutes: 20
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+          HOMEBREW_NO_ANALYTICS: "1"
         run: |
-          brew install jq gum bash cmake ninja ccache
+          need=""
+          for f in jq gum cmake ninja ccache; do command -v "$f" >/dev/null || need="$need $f"; done
+          # dxb's build.sh needs bash >= 4 (macOS ships 3.2)
+          if ! /usr/local/bin/bash -c '[ "${BASH_VERSINFO[0]}" -ge 4 ]' 2>/dev/null &&
+             ! /opt/homebrew/bin/bash -c '[ "${BASH_VERSINFO[0]}" -ge 4 ]' 2>/dev/null; then need="$need bash"; fi
+          echo "installing:${need:- nothing}"
+          [ -z "$need" ] || brew install $need
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle on macOS 14
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
