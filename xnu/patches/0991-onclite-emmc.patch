@@ -22,10 +22,10 @@ index c2864ab..32e10f9 100644
  bsd/dev/redwood_apple80211.c	standard
 diff --git a/bsd/dev/onclite_emmc.c b/bsd/dev/onclite_emmc.c
 new file mode 100644
-index 0000000..d52cad9
+index 0000000..d284cf1
 --- /dev/null
 +++ b/bsd/dev/onclite_emmc.c
-@@ -0,0 +1,673 @@
+@@ -0,0 +1,748 @@
 +/*
 + * onclite (Redmi 7, SDM632) internal eMMC root device, READ-ONLY.
 + *
@@ -293,6 +293,80 @@ index 0000000..d52cad9
 +	delay(1000);
 +}
 +
++/* CMD6 SWITCH, byte write of one EXT_CSD register (R1b), then wait for the card to be ready again */
++static uint32_t
++emmc_switch(uint32_t index, uint32_t value)
++{
++	uint32_t r = 0;
++	uint32_t e = send_cmd((6u << 8) | 0x18 | 0x03, (3u << 24) | (index << 16) | (value << 8), true, &r);
++	if (e) {
++		return e;
++	}
++	delay(2000);
++	return send_cmd((13u << 8) | 0x18 | 0x02, RCA << 16, false, &r);
++}
++
++/* a readable GPT header proves the card and the host agree on width and speed */
++static bool
++gpt_reads(void)
++{
++	uint8_t blk[SECTOR];
++	return read_sectors(1, 1, blk) == 0 && memcmp(blk, "EFI PART", 8) == 0;
++}
++
++/*
++ * 8-bit bus + high-speed timing at 50 MHz (GCC SDCC1 RCG = GPLL0 / 16, the msm8953 "50 MHz" entry).
++ * Boot-arg emmcfast=0 keeps the slow 1-bit 19.2 MHz mode. If the GPT cannot be read afterwards,
++ * everything is put back (card to 1-bit / default timing, host slow, RCG on CXO) and the driver
++ * goes on in the slow mode. CMD6 only changes the EXT_CSD bus-width / timing bytes: no data is written.
++ */
++static void
++emmc_speedup(void)
++{
++	uint32_t fast = 1;
++	PE_parse_boot_argn("emmcfast", &fast, sizeof(fast));
++	if (!fast) {
++		return;
++	}
++	if (emmc_switch(183, 2)) {                              /* EXT_CSD[183] BUS_WIDTH = 8-bit SDR */
++		goto slow;
++	}
++	c_wr8(R_HOSTCTL, c_rd8(R_HOSTCTL) | (1u << 5));         /* host: 8-bit bus */
++	if (!gpt_reads() || emmc_switch(185, 1)) {              /* EXT_CSD[185] HS_TIMING = high speed */
++		goto slow;
++	}
++	c_wr8(R_HOSTCTL, c_rd8(R_HOSTCTL) | (1u << 2));         /* host: high speed enable */
++	/* clock: RCG source GPLL0 (sel 1), half-integer divider 31 = /16, then update */
++	c_wr(R_CLOCK, c_rd(R_CLOCK) & ~4u);                     /* SD clock off while the source changes */
++	g_wr(G_CFG_RCGR, (1u << 8) | 31u);
++	g_wr(G_CMD_RCGR, g_rd(G_CMD_RCGR) | 1u);
++	for (int i = 0; i < 1000 && (g_rd(G_CMD_RCGR) & 1u); i++) {
++		delay(10);
++	}
++	set_clock(0);
++	delay(2000);
++	if (g_rd(G_CMD_RCGR) & (1u << 31) || !gpt_reads()) {
++		printf("ONCLITE eMMC: 8-bit 50 MHz check failed (rcg %#x), back to slow mode\n", g_rd(G_CMD_RCGR));
++		goto slow;
++	}
++	printf("ONCLITE eMMC: 8-bit bus, high-speed timing, 50 MHz\n");
++	return;
++slow:
++	/* undo, in the reverse order, tolerating errors */
++	c_wr(R_CLOCK, c_rd(R_CLOCK) & ~4u);
++	g_wr(G_CFG_RCGR, 0);
++	g_wr(G_CMD_RCGR, g_rd(G_CMD_RCGR) | 1u);
++	for (int i = 0; i < 1000 && (g_rd(G_CMD_RCGR) & 1u); i++) {
++		delay(10);
++	}
++	set_clock(0);
++	c_wr8(R_HOSTCTL, c_rd8(R_HOSTCTL) & ~(1u << 2));
++	(void)emmc_switch(185, 0);
++	(void)emmc_switch(183, 0);
++	c_wr8(R_HOSTCTL, c_rd8(R_HOSTCTL) & ~(1u << 5));
++	printf("ONCLITE eMMC: staying in the slow 1-bit mode (gpt %s)\n", gpt_reads() ? "ok" : "unreadable");
++}
++
 +static int
 +emmc_bringup(void)
 +{
@@ -374,6 +448,7 @@ index 0000000..d52cad9
 +	}
 +	set_clock(0);                                           /* 19.2 MHz, default speed, 1-bit */
 +	oe.stage = 5;
++	emmc_speedup();
 +	return 0;
 +}
 +
