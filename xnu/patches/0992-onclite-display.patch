@@ -8,10 +8,18 @@ MDP5 pipe RGB0 (0x01a15000, already a8r8g8b8 from the shim) latched by CTL0 (0x0
 flush 0x20008, and leave DSI/INTF/Adreno alone. Same flip/compose paths as topaz.
 ---
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index 1d3ee17..b004ddf 100644
+index 1d3ee17..002a904 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -177,8 +177,10 @@ public:
+@@ -35,6 +35,7 @@
+  * the first swap on (it still reaches the persistent log; panics draw).
+  */
+ #include "SweetSurface.h"
++#include <IOKit/IODeviceTreeSupport.h>  /* gIODTPlane (onclite board detection) */
+ 
+ extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
+ extern "C" void sweet_console_retarget(vm_offset_t va);   /* osfmk/console/video_console.c */
+@@ -177,8 +178,10 @@ public:
  	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
  	bool          fDirty;
  	/* topaz direct MDP scanout (VIG0 / CTL0 from TopazGpuW disp.c) */
@@ -23,7 +31,7 @@ index 1d3ee17..b004ddf 100644
  	volatile uint32_t *fIntf1;      /* INTF_1 (DSI0) timing engine: refresh diagnostics */
  	uint32_t      fIntfFrames;
  	/* boot-arg sweetfb_lock=1: the vsync timer follows the panel (vsyncNext) */
-@@ -352,12 +354,42 @@ AppleCLCD::start(IOService *provider)
+@@ -352,12 +355,42 @@ AppleCLCD::start(IOService *provider)
  		IOLog("SWEET FB: no vsync timer\n");
  		return false;
  	}
@@ -72,7 +80,7 @@ index 1d3ee17..b004ddf 100644
  	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, page_size, 0x00000000fffff000ull);
  	fDsiBufPhys = fDsiBuf ? fDsiBuf->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
  	fBlLock = IOLockAlloc();
-@@ -399,7 +431,7 @@ AppleCLCD::start(IOService *provider)
+@@ -399,7 +432,7 @@ AppleCLCD::start(IOService *provider)
  	}
  	OSSafeReleaseNULL(accel);
  	/* dpu sm6115 catalog: intf_1 at mdp+0x6a800, mdp at 0x5e01000 */
@@ -81,7 +89,7 @@ index 1d3ee17..b004ddf 100644
  	if (fIntf1 != NULL) {
  		volatile uint32_t *r = fIntf1 + 0x800 / 4;
  		r[0x0a8 / 4] = 0x3;     /* FRAME_LINE_COUNT_EN */
-@@ -903,7 +935,7 @@ AppleCLCD::showDirect(const uint8_t *rec, SweetSurface **heldIn)
+@@ -903,7 +936,7 @@ AppleCLCD::showDirect(const uint8_t *rec, SweetSurface **heldIn)
  		sweet_hold_set(dropped, false);
  		uint64_t waited = mach_absolute_time(), wns = 0;  /* (present waits for the GPU too) */
  		present(rec);
@@ -90,7 +98,7 @@ index 1d3ee17..b004ddf 100644
  			IODelay(100);                           /* until the MDP has latched it */
  		}
  		absolutetime_to_nanoseconds(mach_absolute_time() - waited, &wns);
-@@ -946,7 +978,7 @@ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride)
+@@ -946,7 +979,7 @@ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride)
  	fVig0[0x14 / 4] = (uint32_t)pa;
  	fVig0[0x24 / 4] = stride;
  	__asm__ volatile("dsb sy" ::: "memory");
