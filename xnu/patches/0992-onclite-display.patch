@@ -8,7 +8,7 @@ MDP5 pipe RGB0 (0x01a15000, already a8r8g8b8 from the shim) latched by CTL0 (0x0
 flush 0x20008, and leave DSI/INTF/Adreno alone. Same flip/compose paths as topaz.
 ---
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
-index 1d3ee17..e802c8a 100644
+index 1d3ee17..d9a9b9b 100644
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
 @@ -35,6 +35,7 @@
@@ -89,7 +89,29 @@ index 1d3ee17..e802c8a 100644
  	if (fIntf1 != NULL) {
  		volatile uint32_t *r = fIntf1 + 0x800 / 4;
  		r[0x0a8 / 4] = 0x3;     /* FRAME_LINE_COUNT_EN */
-@@ -903,7 +936,7 @@ AppleCLCD::showDirect(const uint8_t *rec, SweetSurface **heldIn)
+@@ -418,13 +451,18 @@ AppleCLCD::start(IOService *provider)
+ 		    fBootSrc, fBootStride);
+ 		sweet_scanout_set_geometry(fWidth, fHeight, fLogicalW, fLogicalH);
+ 		vm_size_t fsz = (vm_size_t)fRowBytes * fHeight;
++		/*
++		 * onclite: no shadow buffers. Pointing the MDP at any buffer but LK's splash left the
++		 * screen frozen on the last frame (the text console stopped at this very line), so
++		 * everything is drawn into the splash framebuffer the panel is known to scan.
++		 */
+ 		for (int i = 0; i < 2; i++) {
+-			fFlip[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++			fFlip[i] = fOnclite ? NULL : IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 			    kIODirectionInOut | kIOMemoryPhysicallyContiguous, fsz, 0x00000000fffff000ull);
+ 			fFlipPhys[i] = fFlip[i] ? fFlip[i]->getPhysicalSegment(0, NULL, kIOMemoryMapperNone) : 0;
+ 		}
+-		fFadeOrig = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, fsz, page_size);
+-		fCons = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++		fFadeOrig = fOnclite ? NULL : IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, fsz, page_size);
++		fCons = fOnclite ? NULL : IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+ 		    kIODirectionInOut | kIOMemoryPhysicallyContiguous, fsz, 0x00000000fffff000ull);
+ 		if (fFlip[0] == NULL || fFlip[1] == NULL || fFadeOrig == NULL) {
+ 			OSSafeReleaseNULL(fFlip[0]);
+@@ -903,7 +941,7 @@ AppleCLCD::showDirect(const uint8_t *rec, SweetSurface **heldIn)
  		sweet_hold_set(dropped, false);
  		uint64_t waited = mach_absolute_time(), wns = 0;  /* (present waits for the GPU too) */
  		present(rec);
@@ -98,7 +120,7 @@ index 1d3ee17..e802c8a 100644
  			IODelay(100);                           /* until the MDP has latched it */
  		}
  		absolutetime_to_nanoseconds(mach_absolute_time() - waited, &wns);
-@@ -946,7 +979,15 @@ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride)
+@@ -946,7 +984,15 @@ AppleCLCD::scanFrom(uint64_t pa, uint32_t stride)
  	fVig0[0x14 / 4] = (uint32_t)pa;
  	fVig0[0x24 / 4] = stride;
  	__asm__ volatile("dsb sy" ::: "memory");
@@ -115,3 +137,12 @@ index 1d3ee17..e802c8a 100644
  	__asm__ volatile("dsb sy" ::: "memory");
  	fScanPhys = pa;
  	fScanStride = stride;
+@@ -1240,7 +1286,7 @@ AppleCLCD::flipFrom(const uint8_t *src, uint32_t srcStride)
+ bool
+ AppleCLCD::directPresent(const uint8_t *rec)
+ {
+-	if (fVig0 == NULL) {
++	if (fVig0 == NULL || fOnclite) {        /* onclite: always the copy path into the splash framebuffer */
+ 		return false;
+ 	}
+ 	uint32_t mask = get32(rec, 0x104), layer = 32, n = 0;
